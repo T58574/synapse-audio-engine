@@ -1,0 +1,13 @@
+[package]
+name = "synapse-audio-engine"
+version = "0.2.0"
+edition = "2021"
+description = "High-performance dual-deck C++ audio engine with 10-band EQ, DSP effects, live FFT visualizer, and Rust FFI"
+license = "MIT"
+build = "build.rs"
+
+[dependencies]
+libc = "0.2"
+
+[build-dependencies]
+cc = { version = "1.0", features = ["parallel"] }

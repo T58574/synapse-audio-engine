@@ -1,0 +1,3 @@
+# Vendor third-party single-header libraries from GitHub language stats
+cpp/miniaudio.h linguist-vendored
+cpp/signalsmith* linguist-vendored
