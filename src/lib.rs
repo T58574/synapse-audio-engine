@@ -26,6 +26,26 @@ pub struct TrackAnalysisV2C {
     pub percussiveness: f32,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DeckLiveStateC {
+    pub position_sec: f64,
+    pub duration_sec: f64,
+    pub bpm: f64,
+    pub effective_bpm: f64,
+    pub beat_offset_sec: f64,
+    pub tempo_ratio: f64,
+    pub eq_bass: f32,
+    pub eq_mid: f32,
+    pub eq_treble: f32,
+    pub mix_volume: f32,
+    pub is_playing: c_int,
+    pub mixer_state: c_int,
+    pub transition_progress: f64,
+    pub transition_bars: c_int,
+    pub transition_mode: c_int,
+}
+
 extern "C" {
     pub fn init_audio_engine(sample_rate: c_int, channels: c_int) -> c_int;
     pub fn cleanup_audio_engine();
@@ -70,6 +90,7 @@ extern "C" {
         beat_sync: c_int,
         bass_swap: c_int,
     );
+    pub fn set_automix_bars(bars: c_int);
     pub fn set_track_mix_info(
         slot: c_int,
         bpm: c_double,
@@ -81,6 +102,16 @@ extern "C" {
         to_slot: c_int,
         target_in_sec: c_double,
     );
+    pub fn get_deck_live_state(slot: c_int) -> DeckLiveStateC;
+    pub fn get_deck_waveform_window(
+        slot: c_int,
+        center_sec: c_double,
+        window_sec: c_double,
+        out_low: *mut c_float,
+        out_mid: *mut c_float,
+        out_high: *mut c_float,
+        num_bins: c_int,
+    ) -> c_int;
     pub fn get_track_spectrum(slot: c_int, out_buffer: *mut c_float, max_size: c_int) -> c_int;
     pub fn get_audio_devices_json() -> *const c_char;
     pub fn set_audio_device(device_id_hex: *const c_char) -> c_int;
@@ -98,7 +129,17 @@ mod tests {
             assert_eq!(is_track_playing(0), 0);
             assert_eq!(get_mixer_state(), 0);
             set_automix_profile(1, 10.0, 1, 1);
+            set_automix_bars(8);
             set_track_mix_info(0, 128.0, 0.12, -11.5);
+            let live = get_deck_live_state(0);
+            assert_eq!(live.is_playing, 0);
+            let mut l = [0.0f32; 8];
+            let mut m = [0.0f32; 8];
+            let mut h = [0.0f32; 8];
+            assert_eq!(
+                get_deck_waveform_window(0, 0.0, 8.0, l.as_mut_ptr(), m.as_mut_ptr(), h.as_mut_ptr(), 8),
+                0
+            );
             cleanup_audio_engine();
         }
     }

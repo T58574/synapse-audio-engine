@@ -91,29 +91,6 @@ static void engine_log(const char* level, const char* fmt, ...) {
 
 static const float EQ_FREQS[10] = { 31.25f, 62.5f, 125.0f, 250.0f, 500.0f, 1000.0f, 2000.0f, 4000.0f, 8000.0f, 16000.0f };
 
-struct EqFilter {
-    float lp_state[2] = {0.0f, 0.0f};
-    float hp_state[2] = {0.0f, 0.0f};
-    float hp_prev_in[2] = {0.0f, 0.0f};
-    
-    float bass_gain = 1.0f;
-    float mid_gain = 1.0f;
-    float treble_gain = 1.0f;
-
-    void process(const float* in_frame, float* out_frame, float alpha_lp, float alpha_hp) {
-        for (int c = 0; c < 2; ++c) {
-            float in_val = in_frame[c];
-            lp_state[c] = lp_state[c] + (1.0f - alpha_lp) * (in_val - lp_state[c]);
-            float low_val = lp_state[c];
-            hp_state[c] = alpha_hp * (hp_state[c] + in_val - hp_prev_in[c]);
-            hp_prev_in[c] = in_val;
-            float high_val = hp_state[c];
-            float mid_val = in_val - low_val - high_val;
-            out_frame[c] = low_val * bass_gain + mid_val * mid_gain + high_val * treble_gain;
-        }
-    }
-};
-
 struct BiquadFilter {
     float b0 = 1.0f, b1 = 0.0f, b2 = 0.0f, a1 = 0.0f, a2 = 0.0f;
     float x1[2] = {0.0f, 0.0f};
@@ -139,6 +116,30 @@ struct BiquadFilter {
         a2 = (1.0f - alpha / A) / a0;
     }
 
+    void init_lowpass(float sample_rate, float frequency, float q) {
+        float w0 = 2.0f * 3.14159265358979323846f * frequency / sample_rate;
+        float cos_w0 = cosf(w0);
+        float alpha = sinf(w0) / (2.0f * q);
+        float a0 = 1.0f + alpha;
+        b0 = ((1.0f - cos_w0) * 0.5f) / a0;
+        b1 = (1.0f - cos_w0) / a0;
+        b2 = ((1.0f - cos_w0) * 0.5f) / a0;
+        a1 = (-2.0f * cos_w0) / a0;
+        a2 = (1.0f - alpha) / a0;
+    }
+
+    void init_highpass(float sample_rate, float frequency, float q) {
+        float w0 = 2.0f * 3.14159265358979323846f * frequency / sample_rate;
+        float cos_w0 = cosf(w0);
+        float alpha = sinf(w0) / (2.0f * q);
+        float a0 = 1.0f + alpha;
+        b0 = ((1.0f + cos_w0) * 0.5f) / a0;
+        b1 = -(1.0f + cos_w0) / a0;
+        b2 = ((1.0f + cos_w0) * 0.5f) / a0;
+        a1 = (-2.0f * cos_w0) / a0;
+        a2 = (1.0f - alpha) / a0;
+    }
+
     void process(const float* in, float* out) {
         for (int c = 0; c < 2; ++c) {
             float x = in[c];
@@ -152,6 +153,88 @@ struct BiquadFilter {
             y1[c] = y;
             out[c] = y;
         }
+    }
+};
+
+// 24 dB/oct Linkwitz-Riley (LR4) 3-band DJ Isolator (Low < 260 Hz, Mid 260..3800 Hz, High > 3800 Hz)
+// with per-sample gain smoothing for click-free full-kill (0.0) bass swaps.
+struct EqFilter {
+    BiquadFilter lp_low_1, lp_low_2;
+    BiquadFilter hp_low_1, hp_low_2;
+    BiquadFilter lp_high_1, lp_high_2;
+    BiquadFilter hp_high_1, hp_high_2;
+    float configured_sr = 0.0f;
+
+    float bass_gain = 1.0f;
+    float mid_gain = 1.0f;
+    float treble_gain = 1.0f;
+
+    float cur_bass = 1.0f;
+    float cur_mid = 1.0f;
+    float cur_treble = 1.0f;
+
+    void configure(float sample_rate) {
+        if (sample_rate <= 0.0f) sample_rate = 44100.0f;
+        if (fabsf(configured_sr - sample_rate) < 1.0f) return;
+        configured_sr = sample_rate;
+        const float q = 0.70710678f;
+        lp_low_1.init_lowpass(sample_rate, 260.0f, q);
+        lp_low_2.init_lowpass(sample_rate, 260.0f, q);
+        hp_low_1.init_highpass(sample_rate, 260.0f, q);
+        hp_low_2.init_highpass(sample_rate, 260.0f, q);
+        lp_high_1.init_lowpass(sample_rate, 3800.0f, q);
+        lp_high_2.init_lowpass(sample_rate, 3800.0f, q);
+        hp_high_1.init_highpass(sample_rate, 3800.0f, q);
+        hp_high_2.init_highpass(sample_rate, 3800.0f, q);
+    }
+
+    void reset() {
+        lp_low_1.reset();
+        lp_low_2.reset();
+        hp_low_1.reset();
+        hp_low_2.reset();
+        lp_high_1.reset();
+        lp_high_2.reset();
+        hp_high_1.reset();
+        hp_high_2.reset();
+        cur_bass = bass_gain;
+        cur_mid = mid_gain;
+        cur_treble = treble_gain;
+    }
+
+    void process(const float* in_frame, float* out_frame, float sample_rate) {
+        configure(sample_rate);
+        // Smooth gains (~9ms time constant at 44.1 kHz) so bar-snapped bass kills never click
+        const float smooth = 0.0025f;
+        cur_bass += (bass_gain - cur_bass) * smooth;
+        cur_mid += (mid_gain - cur_mid) * smooth;
+        cur_treble += (treble_gain - cur_treble) * smooth;
+
+        // Fast bypass when isolator is unity
+        if (fabsf(cur_bass - 1.0f) < 1e-4f && fabsf(cur_mid - 1.0f) < 1e-4f && fabsf(cur_treble - 1.0f) < 1e-4f) {
+            out_frame[0] = in_frame[0];
+            out_frame[1] = in_frame[1];
+            return;
+        }
+
+        float low1[2], low[2];
+        lp_low_1.process(in_frame, low1);
+        lp_low_2.process(low1, low);
+
+        float mh1[2], mh[2];
+        hp_low_1.process(in_frame, mh1);
+        hp_low_2.process(mh1, mh);
+
+        float mid1[2], mid[2];
+        lp_high_1.process(mh, mid1);
+        lp_high_2.process(mid1, mid);
+
+        float high1[2], high[2];
+        hp_high_1.process(mh, high1);
+        hp_high_2.process(high1, high);
+
+        out_frame[0] = low[0] * cur_bass + mid[0] * cur_mid + high[0] * cur_treble;
+        out_frame[1] = low[1] * cur_bass + mid[1] * cur_mid + high[1] * cur_treble;
     }
 };
 
@@ -315,6 +398,12 @@ struct TrackState {
     float gain_comp = 1.0f;
     std::string key = "8A";
     std::vector<float> waveform;
+    // High-resolution 50ms/bin (20 Hz) 3-band RGB waveform for VirtualDJ-style scrolling decks
+    std::vector<float> wf_low;
+    std::vector<float> wf_mid;
+    std::vector<float> wf_high;
+    double wf_bin_sec = 0.05;
+    float mix_volume = 1.0f;
     std::vector<float> recent_samples;
     int recent_ptr = 0;
     EqFilter eq;
@@ -383,9 +472,23 @@ static int g_mixer_state = 0;
 static double g_crossfade_elapsed = 0.0;
 static double g_crossfade_duration = 8.0;
 static int g_automix_mode = 0;
+static int g_automix_bars = 8;
 static bool g_automix_beat_sync = true;
 static bool g_automix_bass_swap = true;
 static double g_transition_start_tempo = 1.0;
+static double g_sync_from_bpm = 120.0;
+static double g_sync_to_bpm = 120.0;
+static bool g_sync_master_active = false;
+static double g_last_transition_progress = 0.0;
+
+struct PendingTransition {
+    bool armed = false;
+    int from_slot = 0;
+    int to_slot = 1;
+    double target_in_sec = 0.0;
+};
+static PendingTransition g_pending_transition;
+static std::mutex g_pending_mtx;
 static int g_sample_rate = 44100;
 static int g_channels = 2;
 
@@ -733,7 +836,7 @@ static void analyze_audio_v2(const char* file_path, AudioAnalysisResult& out) {
     }
     while (calc_bpm < 70.0) calc_bpm *= 2.0;
     while (calc_bpm > 180.0) calc_bpm /= 2.0;
-    out.bpm = std::round(calc_bpm);
+    out.bpm = std::round(calc_bpm * 10.0) / 10.0;
     if (out.bpm < 40.0 || out.bpm > 250.0 || std::isnan(out.bpm)) {
         out.bpm = 120.0;
     }
@@ -894,14 +997,10 @@ static void get_audio_frames(TrackState& ts, float* out_buffer, int frame_count,
     }
 
     auto apply_eq = [&](float* buf, int f_count) {
-        double cutoff_lp = 250.0;
-        double cutoff_hp = 4000.0;
-        float alpha_lp = (float)exp(-2.0 * M_PI * cutoff_lp / sample_rate);
-        float alpha_hp = (float)exp(-2.0 * M_PI * cutoff_hp / sample_rate);
         for (int i = 0; i < f_count; i++) {
             float in_frame[2] = { buf[i * channels], buf[i * channels + 1] };
             float out_frame[2] = { 0.0f, 0.0f };
-            ts.eq.process(in_frame, out_frame, alpha_lp, alpha_hp);
+            ts.eq.process(in_frame, out_frame, (float)sample_rate);
             buf[i * channels] = out_frame[0];
             buf[i * channels + 1] = out_frame[1];
         }
@@ -1079,8 +1178,201 @@ static void audio_callback(ma_device* pDevice, void* pOutput, const void* pInput
     int sample_rate = pDevice->sampleRate;
     if (channels <= 0 || sample_rate <= 0) return;
 
+    // Consume armed sample-accurate smart transition right inside the audio callback
+    // so incoming deck aligns to the exact PCM cursor of the outgoing deck (zero flam!).
+    {
+        PendingTransition pt;
+        {
+            std::lock_guard<std::mutex> lk(g_pending_mtx);
+            if (g_pending_transition.armed) {
+                pt = g_pending_transition;
+                g_pending_transition.armed = false;
+            }
+        }
+        if (pt.armed) {
+            int from_slot = pt.from_slot;
+            int to_slot = pt.to_slot;
+            double from_pos = 0.0;
+            double from_bpm = 120.0;
+            double from_beat_off = 0.0;
+            bool from_playing = false;
+            {
+                std::lock_guard<std::mutex> lock_from(g_tracks[from_slot].mtx);
+                from_playing = g_tracks[from_slot].is_playing;
+                from_bpm = g_tracks[from_slot].bpm;
+                from_beat_off = g_tracks[from_slot].beat_offset_sec;
+                if (g_tracks[from_slot].has_decoder && g_tracks[from_slot].decoder && g_tracks[from_slot].decoder->outputSampleRate > 0) {
+                    ma_uint64 cur = 0;
+                    ma_decoder_get_cursor_in_pcm_frames(g_tracks[from_slot].decoder, &cur);
+                    from_pos = (double)cur / g_tracks[from_slot].decoder->outputSampleRate;
+                }
+            }
+
+            std::lock_guard<std::mutex> lock_to(g_tracks[to_slot].mtx);
+            TrackState& ts_to = g_tracks[to_slot];
+            if (ts_to.has_decoder && ts_to.decoder) {
+                double seek_to = pt.target_in_sec >= 0.0 ? pt.target_in_sec : 0.0;
+                double to_bpm = ts_to.bpm;
+                double start_tempo = 1.0;
+                g_sync_master_active = false;
+
+                if (from_playing && g_automix_beat_sync && from_bpm >= 50.0 && to_bpm >= 50.0) {
+                    // Support half-time / double-time BPM matching
+                    double adj_to_bpm = to_bpm;
+                    double best_dist = fabs(from_bpm / to_bpm - 1.0);
+                    double d2 = fabs((from_bpm * 2.0) / to_bpm - 1.0);
+                    double dh = fabs((from_bpm * 0.5) / to_bpm - 1.0);
+                    if (d2 < best_dist) { best_dist = d2; adj_to_bpm = to_bpm * 0.5; }
+                    if (dh < best_dist) { best_dist = dh; adj_to_bpm = to_bpm * 2.0; }
+
+                    if (best_dist <= 0.09) {
+                        start_tempo = from_bpm / adj_to_bpm;
+                        g_sync_from_bpm = from_bpm;
+                        g_sync_to_bpm = adj_to_bpm;
+                        g_sync_master_active = true;
+                    }
+
+                    // Sample-accurate beat phase alignment
+                    double from_period = 60.0 / from_bpm;
+                    double to_period = 60.0 / to_bpm;
+                    double from_phase = fmod(from_pos - from_beat_off, from_period);
+                    if (from_phase < 0.0) from_phase += from_period;
+                    double phase_frac = from_phase / from_period;
+
+                    double base_beats = std::floor((seek_to - ts_to.beat_offset_sec) / to_period);
+                    if (base_beats < 0.0) base_beats = 0.0;
+                    double aligned = ts_to.beat_offset_sec + (base_beats + phase_frac) * to_period;
+                    if (aligned >= 0.0 && aligned < ts_to.duration * 0.5) {
+                        seek_to = aligned;
+                    }
+                }
+
+                // Seek immediately on this exact callback frame
+                ma_uint64 target_frame = (ma_uint64)(seek_to * ts_to.decoder->outputSampleRate);
+                ma_uint64 total_frames = 0;
+                if (ma_decoder_get_length_in_pcm_frames(ts_to.decoder, &total_frames) == MA_SUCCESS && total_frames > 0) {
+                    if (target_frame >= total_frames) target_frame = total_frames - 1;
+                }
+                ma_decoder_seek_to_pcm_frame(ts_to.decoder, target_frame);
+                ts_to.seek_position = -1.0;
+                if (ts_to.stretch_initialized) ts_to.stretch.reset();
+
+                ts_to.tempo_ratio = start_tempo;
+                ts_to.pitch_semi = 0.0;
+                if (from_playing && g_automix_mode == 1 && g_automix_bass_swap) {
+                    ts_to.eq.bass_gain = 0.0f;
+                    ts_to.eq.cur_bass = 0.0f;
+                    ts_to.eq.mid_gain = 0.45f;
+                    ts_to.eq.cur_mid = 0.45f;
+                    ts_to.eq.treble_gain = 0.60f;
+                    ts_to.eq.cur_treble = 0.60f;
+                } else {
+                    ts_to.eq.bass_gain = 1.0f;
+                    ts_to.eq.mid_gain = 1.0f;
+                    ts_to.eq.treble_gain = 1.0f;
+                    ts_to.eq.reset();
+                }
+                ts_to.is_playing = true;
+
+                if (from_playing) {
+                    g_crossfade_elapsed = 0.0;
+                    if (g_automix_mode == 1 && g_automix_bars > 0 && from_bpm >= 50.0) {
+                        // Exact musical phrase duration: bars * 4 beats
+                        double bar_dur = (double)(g_automix_bars * 4) * (60.0 / from_bpm);
+                        if (bar_dur < 3.0) bar_dur = 3.0;
+                        if (bar_dur > 45.0) bar_dur = 45.0;
+                        g_actual_crossfade_duration = bar_dur;
+                    } else {
+                        g_actual_crossfade_duration = g_crossfade_duration;
+                    }
+                    g_transition_start_tempo = start_tempo;
+                    g_last_transition_progress = 0.0;
+                    g_mixer_state = (to_slot == 1) ? 1 : 3;
+                    ENGINE_LOGI("audio_callback: LOCKED TRANSITION %d->%d seek=%.3fs tempo=%.4f dur=%.2fs (%d bars)",
+                                from_slot, to_slot, seek_to, start_tempo, g_actual_crossfade_duration, g_automix_bars);
+                } else {
+                    g_transition_start_tempo = 1.0;
+                    g_sync_master_active = false;
+                    g_last_transition_progress = 0.0;
+                    g_mixer_state = (to_slot == 0) ? 0 : 2;
+                }
+            }
+        }
+    }
+
     if (g_mixer_state == 1 || g_mixer_state == 3) {
         g_crossfade_elapsed += (double)frameCount / sample_rate;
+    }
+
+    // Apply profile EQ & Dual-Deck Master-Sync tempo BEFORE rendering frames so this block is already locked
+    double active_t = 0.0;
+    if (g_mixer_state == 1 || g_mixer_state == 3) {
+        int out_slot = (g_mixer_state == 1) ? 0 : 1;
+        int in_slot  = (g_mixer_state == 1) ? 1 : 0;
+
+        active_t = g_actual_crossfade_duration > 0.0 ? (g_crossfade_elapsed / g_actual_crossfade_duration) : 1.0;
+        if (active_t < 0.0) active_t = 0.0;
+        if (active_t > 1.0) active_t = 1.0;
+        g_last_transition_progress = active_t;
+
+        if (g_automix_mode == 1) {
+            // LongBlend (Techno / Club):
+            // 1. Dual-deck Master-Sync glide: both decks share the exact same master_bpm(t)
+            //    so kicks NEVER drift out of phase across 4/8/16 bars!
+            if (g_automix_beat_sync && g_sync_master_active && g_sync_from_bpm > 40.0 && g_sync_to_bpm > 40.0) {
+                double master_bpm = g_sync_from_bpm + (g_sync_to_bpm - g_sync_from_bpm) * active_t;
+                double out_ratio = master_bpm / g_sync_from_bpm;
+                double in_ratio = master_bpm / g_sync_to_bpm;
+                {
+                    std::lock_guard<std::mutex> lock_out(g_tracks[out_slot].mtx);
+                    g_tracks[out_slot].tempo_ratio = out_ratio;
+                }
+                {
+                    std::lock_guard<std::mutex> lock_in(g_tracks[in_slot].mtx);
+                    g_tracks[in_slot].tempo_ratio = in_ratio;
+                }
+            }
+
+            // 2. True Full-Kill 24dB/oct Linkwitz-Riley Bar-Snapped Bass Swap at t = 0.50!
+            //    Bars 1..N/2: incoming bass = 0.0 (FULL KILL), outgoing bass = 1.0 (zero kick clash!)
+            //    Bar N/2+1 (t >= 0.50): outgoing bass = 0.0 (FULL KILL), incoming bass = 1.0 (clean drop!)
+            if (g_automix_bass_swap) {
+                bool swapped = active_t >= 0.50;
+                float out_bass = swapped ? 0.0f : 1.0f;
+                float in_bass = swapped ? 1.0f : 0.0f;
+                float in_mid = active_t < 0.45 ? (float)(0.45 + 0.55 * (active_t / 0.45)) : 1.0f;
+                float in_high = active_t < 0.35 ? (float)(0.60 + 0.40 * (active_t / 0.35)) : 1.0f;
+                float out_mid = active_t > 0.55 ? (float)(1.0 - 0.50 * ((active_t - 0.55) / 0.45)) : 1.0f;
+                float out_high = active_t > 0.65 ? (float)(1.0 - 0.45 * ((active_t - 0.65) / 0.35)) : 1.0f;
+
+                {
+                    std::lock_guard<std::mutex> lock_out(g_tracks[out_slot].mtx);
+                    g_tracks[out_slot].eq.bass_gain = out_bass;
+                    g_tracks[out_slot].eq.mid_gain = out_mid;
+                    g_tracks[out_slot].eq.treble_gain = out_high;
+                }
+                {
+                    std::lock_guard<std::mutex> lock_in(g_tracks[in_slot].mtx);
+                    g_tracks[in_slot].eq.bass_gain = in_bass;
+                    g_tracks[in_slot].eq.mid_gain = in_mid;
+                    g_tracks[in_slot].eq.treble_gain = in_high;
+                }
+            }
+        } else if (g_automix_mode == 2) {
+            float out_treble = (float)(1.0 - 0.70 * active_t);
+            std::lock_guard<std::mutex> lock_out(g_tracks[out_slot].mtx);
+            g_tracks[out_slot].eq.treble_gain = out_treble;
+        } else if (g_automix_mode == 3) {
+            {
+                std::lock_guard<std::mutex> lock_out(g_tracks[out_slot].mtx);
+                g_tracks[out_slot].eq.treble_gain = (float)(1.0 - 0.80 * active_t);
+                g_tracks[out_slot].eq.bass_gain = (float)(1.0 - 0.50 * active_t);
+            }
+            {
+                std::lock_guard<std::mutex> lock_in(g_tracks[in_slot].mtx);
+                g_tracks[in_slot].eq.treble_gain = (float)(0.45 + 0.55 * active_t);
+            }
+        }
     }
 
     std::vector<float> buf0(frameCount * 2);
@@ -1094,81 +1386,26 @@ static void audio_callback(ma_device* pDevice, void* pOutput, const void* pInput
     if (g_mixer_state == 1 || g_mixer_state == 3) {
         int out_slot = (g_mixer_state == 1) ? 0 : 1;
         int in_slot  = (g_mixer_state == 1) ? 1 : 0;
-
-        double t = g_actual_crossfade_duration > 0.0 ? (g_crossfade_elapsed / g_actual_crossfade_duration) : 1.0;
-        if (t < 0.0) t = 0.0;
-        if (t > 1.0) t = 1.0;
-
-        // Profile-driven EQ automation & tempo ramp during active transition
-        if (g_automix_mode == 1) {
-            // LongBlend (Techno / House / DnB): bass swap at midpoint + smooth tempo return
-            if (g_automix_bass_swap) {
-                float out_bass = 1.0f;
-                float in_bass = 0.12f;
-                if (t < 0.45) {
-                    out_bass = 1.0f;
-                    in_bass = 0.12f;
-                } else if (t <= 0.55) {
-                    float s = (float)((t - 0.45) / 0.10);
-                    out_bass = 1.0f - s * 0.88f;
-                    in_bass = 0.12f + s * 0.88f;
-                } else {
-                    out_bass = 0.12f;
-                    in_bass = 1.0f;
-                }
-                {
-                    std::lock_guard<std::mutex> lock_out(g_tracks[out_slot].mtx);
-                    g_tracks[out_slot].eq.bass_gain = out_bass;
-                    g_tracks[out_slot].eq.mid_gain = 1.0f;
-                    g_tracks[out_slot].eq.treble_gain = 1.0f;
-                }
-                {
-                    std::lock_guard<std::mutex> lock_in(g_tracks[in_slot].mtx);
-                    g_tracks[in_slot].eq.bass_gain = in_bass;
-                    g_tracks[in_slot].eq.mid_gain = 1.0f;
-                    g_tracks[in_slot].eq.treble_gain = 1.0f;
-                }
-            }
-            if (g_automix_beat_sync && fabs(g_transition_start_tempo - 1.0) > 1e-4) {
-                double ramp = t > 0.5 ? (t - 0.5) / 0.5 : 0.0;
-                double cur_tempo = g_transition_start_tempo + (1.0 - g_transition_start_tempo) * ramp;
-                std::lock_guard<std::mutex> lock_in(g_tracks[in_slot].mtx);
-                g_tracks[in_slot].tempo_ratio = cur_tempo;
-            }
-        } else if (g_automix_mode == 2) {
-            // QuickCut (Rap / Hip-Hop / Rock): clean treble trim on outgoing so vocals never clash
-            float out_treble = (float)(1.0 - 0.65 * t);
-            std::lock_guard<std::mutex> lock_out(g_tracks[out_slot].mtx);
-            g_tracks[out_slot].eq.treble_gain = out_treble;
-        } else if (g_automix_mode == 3) {
-            // FilterSweep (Chill / Synthwave): gentle high-cut out, smooth bloom in
-            {
-                std::lock_guard<std::mutex> lock_out(g_tracks[out_slot].mtx);
-                g_tracks[out_slot].eq.treble_gain = (float)(1.0 - 0.80 * t);
-                g_tracks[out_slot].eq.bass_gain = (float)(1.0 - 0.45 * t);
-            }
-            {
-                std::lock_guard<std::mutex> lock_in(g_tracks[in_slot].mtx);
-                g_tracks[in_slot].eq.treble_gain = (float)(0.45 + 0.55 * t);
-            }
-        }
+        double t = active_t;
 
         float vol_out = 1.0f;
         float vol_in = 0.0f;
         if (g_automix_mode == 1) {
-            // DJ fader curve: bring incoming up over first 40%, hold both, fade outgoing over last 45%
-            vol_in = t < 0.40 ? (float)std::sin((t / 0.40) * M_PI * 0.5) : 1.0f;
+            // Club DJ fader curve: incoming rises smoothly to full before bass swap,
+            // outgoing holds full until bass swap then fades cleanly out.
+            vol_in = t < 0.35 ? (float)std::sin((t / 0.35) * M_PI * 0.5) : 1.0f;
             vol_out = t < 0.55 ? 1.0f : (float)std::cos(((t - 0.55) / 0.45) * M_PI * 0.5);
         } else if (g_automix_mode == 2) {
-            // Punchy entry + fast vocal-clearing exit
             float c = (float)std::cos(t * M_PI * 0.5);
             vol_out = c * c;
             vol_in = t < 0.35 ? (float)std::sin((t / 0.35) * M_PI * 0.5) : 1.0f;
         } else {
-            // EqualPower (mode 0) & FilterSweep (mode 3)
             vol_out = (float)std::cos(t * M_PI * 0.5);
             vol_in = (float)std::sin(t * M_PI * 0.5);
         }
+
+        g_tracks[out_slot].mix_volume = vol_out;
+        g_tracks[in_slot].mix_volume = vol_in;
 
         const float* b_out = (out_slot == 0) ? buf0.data() : buf1.data();
         const float* b_in  = (in_slot == 0) ? buf0.data() : buf1.data();
@@ -1185,6 +1422,7 @@ static void audio_callback(ma_device* pDevice, void* pOutput, const void* pInput
                 g_tracks[out_slot].eq.bass_gain = 1.0f;
                 g_tracks[out_slot].eq.mid_gain = 1.0f;
                 g_tracks[out_slot].eq.treble_gain = 1.0f;
+                g_tracks[out_slot].mix_volume = 0.0f;
             }
             {
                 std::lock_guard<std::mutex> lock_in(g_tracks[in_slot].mtx);
@@ -1193,14 +1431,21 @@ static void audio_callback(ma_device* pDevice, void* pOutput, const void* pInput
                 g_tracks[in_slot].eq.bass_gain = 1.0f;
                 g_tracks[in_slot].eq.mid_gain = 1.0f;
                 g_tracks[in_slot].eq.treble_gain = 1.0f;
+                g_tracks[in_slot].mix_volume = 1.0f;
             }
             g_transition_start_tempo = 1.0;
+            g_sync_master_active = false;
+            g_last_transition_progress = 0.0;
             g_mixer_state = (in_slot == 1) ? 2 : 0;
             ENGINE_LOGI("crossfade %d -> %d complete (mixer_state=%d)", out_slot, in_slot, g_mixer_state);
         }
     } else if (g_mixer_state == 0) {
+        g_tracks[0].mix_volume = 1.0f;
+        g_tracks[1].mix_volume = 0.0f;
         std::memcpy(mixed_stereo.data(), buf0.data(), frameCount * 2 * sizeof(float));
     } else if (g_mixer_state == 2) {
+        g_tracks[0].mix_volume = 0.0f;
+        g_tracks[1].mix_volume = 1.0f;
         std::memcpy(mixed_stereo.data(), buf1.data(), frameCount * 2 * sizeof(float));
     }
 
@@ -1284,6 +1529,80 @@ void cleanup_audio_engine() {
     }
 }
 
+static void build_deck_rgb_waveform(
+    const char* file_path,
+    std::vector<float>& out_low,
+    std::vector<float>& out_mid,
+    std::vector<float>& out_high,
+    double bin_sec
+) {
+    out_low.clear();
+    out_mid.clear();
+    out_high.clear();
+
+    ma_decoder dec;
+    if (init_decoder_fixed(file_path, &dec) != MA_SUCCESS) {
+        return;
+    }
+
+    int sr = (int)dec.outputSampleRate;
+    int ch = (int)dec.outputChannels;
+    if (sr <= 0 || ch <= 0) {
+        ma_decoder_uninit(&dec);
+        return;
+    }
+
+    int bin_frames = std::max(1, (int)(sr * bin_sec));
+    std::vector<float> buf(bin_frames * ch);
+    float alpha_lp = (float)exp(-2.0 * M_PI * 260.0 / (double)sr);
+    float alpha_hp = (float)exp(-2.0 * M_PI * 3200.0 / (double)sr);
+    float lp_s = 0.0f;
+    float hp_s = 0.0f;
+    float hp_prev = 0.0f;
+
+    float max_l = 1e-4f, max_m = 1e-4f, max_h = 1e-4f;
+    while (true) {
+        ma_uint64 read_frames = 0;
+        ma_decoder_read_pcm_frames(&dec, buf.data(), bin_frames, &read_frames);
+        if (read_frames == 0) break;
+
+        double sl = 0.0, sm = 0.0, sh = 0.0;
+        for (ma_uint64 i = 0; i < read_frames; i++) {
+            float mono = 0.0f;
+            for (int c = 0; c < ch; c++) mono += buf[i * ch + c];
+            mono /= (float)ch;
+
+            lp_s = lp_s + (1.0f - alpha_lp) * (mono - lp_s);
+            float low = lp_s;
+            hp_s = alpha_hp * (hp_s + mono - hp_prev);
+            hp_prev = mono;
+            float high = hp_s;
+            float mid = mono - low - high;
+
+            sl += (double)low * (double)low;
+            sm += (double)mid * (double)mid;
+            sh += (double)high * (double)high;
+        }
+        float rl = (float)sqrt(sl / (double)read_frames);
+        float rm = (float)sqrt(sm / (double)read_frames);
+        float rh = (float)sqrt(sh / (double)read_frames);
+        if (rl > max_l) max_l = rl;
+        if (rm > max_m) max_m = rm;
+        if (rh > max_h) max_h = rh;
+        out_low.push_back(rl);
+        out_mid.push_back(rm);
+        out_high.push_back(rh);
+    }
+
+    ma_decoder_uninit(&dec);
+
+    for (size_t i = 0; i < out_low.size(); i++) {
+        out_low[i] = std::min(1.0f, powf(out_low[i] / max_l, 0.72f));
+        out_mid[i] = std::min(1.0f, powf(out_mid[i] / max_m, 0.72f));
+        out_high[i] = std::min(1.0f, powf(out_high[i] / max_h, 0.72f));
+    }
+}
+
 int load_track(int slot, const char* file_path) {
     ENGINE_LOGI("load_track slot=%d path=%s", slot, file_path);
     engine_log_open();
@@ -1303,6 +1622,9 @@ int load_track(int slot, const char* file_path) {
     }
 
     TrackState& ts = g_tracks[slot];
+    std::vector<float> rgb_low, rgb_mid, rgb_high;
+    build_deck_rgb_waveform(file_path, rgb_low, rgb_mid, rgb_high, 0.05);
+
     std::lock_guard<std::mutex> lock(ts.mtx);
     if (ts.has_decoder && ts.decoder) {
         ma_decoder_uninit(ts.decoder);
@@ -1323,12 +1645,15 @@ int load_track(int slot, const char* file_path) {
     ts.pitch_semi = 0.0;
     ts.recent_samples.assign(1024, 0.0f);
     ts.recent_ptr = 0;
-    ts.eq.lp_state[0] = ts.eq.lp_state[1] = 0.0f;
-    ts.eq.hp_state[0] = ts.eq.hp_state[1] = 0.0f;
-    ts.eq.hp_prev_in[0] = ts.eq.hp_prev_in[1] = 0.0f;
     ts.eq.bass_gain = 1.0f;
     ts.eq.mid_gain = 1.0f;
     ts.eq.treble_gain = 1.0f;
+    ts.eq.configure((float)g_sample_rate);
+    ts.eq.reset();
+    ts.wf_low = std::move(rgb_low);
+    ts.wf_mid = std::move(rgb_mid);
+    ts.wf_high = std::move(rgb_high);
+    ts.wf_bin_sec = 0.05;
     ts.beat_offset_sec = 0.0;
     ts.loudness_db = -14.0;
     ts.gain_comp = 1.0f;
@@ -1622,90 +1947,95 @@ void set_track_mix_info(int slot, double bpm, double beat_offset_sec, double lou
                 slot, ts.bpm, ts.beat_offset_sec, ts.loudness_db, ts.gain_comp);
 }
 
+void set_automix_bars(int bars) {
+    if (bars < 2) bars = 2;
+    if (bars > 32) bars = 32;
+    g_automix_bars = bars;
+    ENGINE_LOGI("set_automix_bars=%d", bars);
+}
+
 void start_smart_transition(int from_slot, int to_slot, double target_in_sec) {
     if (from_slot < 0 || from_slot > 1 || to_slot < 0 || to_slot > 1 || from_slot == to_slot) return;
     if (!g_device_initialized) {
         init_audio_engine(g_sample_rate > 0 ? g_sample_rate : 44100, 2);
     }
 
-    double from_pos = 0.0;
-    double from_bpm = 120.0;
-    double from_beat_off = 0.0;
-    bool from_playing = false;
-    {
-        std::lock_guard<std::mutex> lock_from(g_tracks[from_slot].mtx);
-        from_playing = g_tracks[from_slot].is_playing;
-        from_bpm = g_tracks[from_slot].bpm;
-        from_beat_off = g_tracks[from_slot].beat_offset_sec;
-        if (g_tracks[from_slot].has_decoder && g_tracks[from_slot].decoder && g_tracks[from_slot].decoder->outputSampleRate > 0) {
-            ma_uint64 cur = 0;
-            ma_decoder_get_cursor_in_pcm_frames(g_tracks[from_slot].decoder, &cur);
-            from_pos = (double)cur / g_tracks[from_slot].decoder->outputSampleRate;
+    std::lock_guard<std::mutex> lk(g_pending_mtx);
+    g_pending_transition.armed = true;
+    g_pending_transition.from_slot = from_slot;
+    g_pending_transition.to_slot = to_slot;
+    g_pending_transition.target_in_sec = target_in_sec >= 0.0 ? target_in_sec : 0.0;
+    ENGINE_LOGI("start_smart_transition ARMED %d -> %d target_in=%.2fs bars=%d mode=%d",
+                from_slot, to_slot, g_pending_transition.target_in_sec, g_automix_bars, g_automix_mode);
+}
+
+DeckLiveStateC get_deck_live_state(int slot) {
+    DeckLiveStateC st;
+    memset(&st, 0, sizeof(st));
+    st.bpm = 120.0;
+    st.effectiveBpm = 120.0;
+    st.tempoRatio = 1.0;
+    st.eqBass = 1.0f;
+    st.eqMid = 1.0f;
+    st.eqTreble = 1.0f;
+    st.mixerState = g_mixer_state;
+    st.transitionProgress = g_last_transition_progress;
+    st.transitionBars = g_automix_bars;
+    st.transitionMode = g_automix_mode;
+    if (slot < 0 || slot > 1) return st;
+
+    TrackState& ts = g_tracks[slot];
+    std::lock_guard<std::mutex> lock(ts.mtx);
+    st.durationSec = ts.duration;
+    st.bpm = ts.bpm;
+    st.tempoRatio = ts.tempo_ratio;
+    st.effectiveBpm = ts.bpm * ts.tempo_ratio;
+    st.beatOffsetSec = ts.beat_offset_sec;
+    st.eqBass = ts.eq.cur_bass;
+    st.eqMid = ts.eq.cur_mid;
+    st.eqTreble = ts.eq.cur_treble;
+    st.mixVolume = ts.mix_volume;
+    st.isPlaying = ts.is_playing ? 1 : 0;
+    if (ts.has_decoder && ts.decoder && ts.decoder->outputSampleRate > 0) {
+        ma_uint64 cur = 0;
+        ma_decoder_get_cursor_in_pcm_frames(ts.decoder, &cur);
+        st.positionSec = (double)cur / ts.decoder->outputSampleRate;
+    }
+    return st;
+}
+
+int get_deck_waveform_window(
+    int slot,
+    double center_sec,
+    double window_sec,
+    float* out_low,
+    float* out_mid,
+    float* out_high,
+    int num_bins
+) {
+    if (slot < 0 || slot > 1 || num_bins <= 0 || !out_low || !out_mid || !out_high) return 0;
+    memset(out_low, 0, sizeof(float) * num_bins);
+    memset(out_mid, 0, sizeof(float) * num_bins);
+    memset(out_high, 0, sizeof(float) * num_bins);
+
+    TrackState& ts = g_tracks[slot];
+    std::lock_guard<std::mutex> lock(ts.mtx);
+    size_t n = ts.wf_low.size();
+    if (n == 0 || ts.wf_bin_sec <= 0.0 || window_sec <= 0.0) return 0;
+
+    double start_sec = center_sec - window_sec * 0.5;
+    double step_sec = window_sec / (double)num_bins;
+    for (int i = 0; i < num_bins; i++) {
+        double t = start_sec + (i + 0.5) * step_sec;
+        if (t < 0.0) continue;
+        int idx = (int)std::floor(t / ts.wf_bin_sec);
+        if (idx >= 0 && (size_t)idx < n) {
+            out_low[i] = ts.wf_low[idx];
+            out_mid[i] = ts.wf_mid[idx];
+            out_high[i] = ts.wf_high[idx];
         }
     }
-
-    std::lock_guard<std::mutex> lock_to(g_tracks[to_slot].mtx);
-    TrackState& ts_to = g_tracks[to_slot];
-    if (!ts_to.has_decoder || !ts_to.decoder) {
-        ENGINE_LOGW("start_smart_transition: no decoder on to_slot=%d", to_slot);
-        return;
-    }
-
-    double seek_to = target_in_sec >= 0.0 ? target_in_sec : 0.0;
-    double start_tempo = 1.0;
-
-    if (from_playing && g_automix_beat_sync && from_bpm >= 50.0 && ts_to.bpm >= 50.0) {
-        // Compute tempo match ratio (supporting half-time / double-time)
-        double candidates[3] = { from_bpm / ts_to.bpm, (from_bpm * 2.0) / ts_to.bpm, (from_bpm * 0.5) / ts_to.bpm };
-        double best_ratio = candidates[0];
-        double best_dist = fabs(best_ratio - 1.0);
-        for (int i = 1; i < 3; i++) {
-            double d = fabs(candidates[i] - 1.0);
-            if (d < best_dist) {
-                best_dist = d;
-                best_ratio = candidates[i];
-            }
-        }
-        // Only time-stretch if within ±8% so pitch/timbre stays natural
-        if (best_dist <= 0.08) {
-            start_tempo = best_ratio;
-        }
-
-        // Phase-align incoming beat to outgoing deck's current beat phase
-        double from_period = 60.0 / from_bpm;
-        double to_period = 60.0 / ts_to.bpm;
-        double from_phase = fmod(from_pos - from_beat_off, from_period);
-        if (from_phase < 0.0) from_phase += from_period;
-        double phase_frac = from_phase / from_period;
-
-        double base_beats = std::floor((seek_to - ts_to.beat_offset_sec) / to_period);
-        if (base_beats < 0.0) base_beats = 0.0;
-        double aligned = ts_to.beat_offset_sec + (base_beats + phase_frac) * to_period;
-        if (aligned >= 0.0 && aligned < ts_to.duration * 0.5) {
-            seek_to = aligned;
-        }
-    }
-
-    ts_to.seek_position = seek_to;
-    ts_to.tempo_ratio = start_tempo;
-    ts_to.pitch_semi = 0.0;
-    ts_to.eq.bass_gain = (from_playing && g_automix_mode == 1 && g_automix_bass_swap) ? 0.12f : 1.0f;
-    ts_to.eq.mid_gain = 1.0f;
-    ts_to.eq.treble_gain = 1.0f;
-    ts_to.is_playing = true;
-
-    if (from_playing) {
-        g_crossfade_elapsed = 0.0;
-        g_actual_crossfade_duration = g_crossfade_duration;
-        g_transition_start_tempo = start_tempo;
-        g_mixer_state = (to_slot == 1) ? 1 : 3;
-        ENGINE_LOGI("start_smart_transition %d -> %d seek=%.2fs tempo=%.4f dur=%.1fs mode=%d",
-                    from_slot, to_slot, seek_to, start_tempo, g_actual_crossfade_duration, g_automix_mode);
-    } else {
-        g_transition_start_tempo = 1.0;
-        g_mixer_state = (to_slot == 0) ? 0 : 2;
-        ENGINE_LOGI("start_smart_transition direct play slot=%d seek=%.2fs", to_slot, seek_to);
-    }
+    return num_bins;
 }
 
 void free_track_analysis_v2(TrackAnalysisV2C analysis) {

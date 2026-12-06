@@ -29,6 +29,24 @@ typedef struct {
     float percussiveness;
 } TrackAnalysisV2C;
 
+typedef struct {
+    double positionSec;
+    double durationSec;
+    double bpm;
+    double effectiveBpm;
+    double beatOffsetSec;
+    double tempoRatio;
+    float eqBass;
+    float eqMid;
+    float eqTreble;
+    float mixVolume;
+    int isPlaying;
+    int mixerState;
+    double transitionProgress;
+    int transitionBars;
+    int transitionMode;
+} DeckLiveStateC;
+
 int init_audio_engine(int sample_rate, int channels);
 void cleanup_audio_engine();
 int load_track(int slot, const char* file_path);
@@ -53,8 +71,19 @@ TrackMetadataC analyze_file(const char* file_path);
 TrackAnalysisV2C analyze_file_v2(const char* file_path);
 void free_track_analysis_v2(TrackAnalysisV2C analysis);
 void set_automix_profile(int mode, double duration_sec, int beat_sync, int bass_swap);
+void set_automix_bars(int bars);
 void set_track_mix_info(int slot, double bpm, double beat_offset_sec, double loudness_db);
 void start_smart_transition(int from_slot, int to_slot, double target_in_sec);
+DeckLiveStateC get_deck_live_state(int slot);
+int get_deck_waveform_window(
+    int slot,
+    double center_sec,
+    double window_sec,
+    float* out_low,
+    float* out_mid,
+    float* out_high,
+    int num_bins
+);
 int get_track_spectrum(int slot, float* out_buffer, int max_size);
 const char* get_audio_devices_json();
 int set_audio_device(const char* device_id_hex);
