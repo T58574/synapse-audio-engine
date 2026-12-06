@@ -9,6 +9,23 @@ pub struct TrackMetadataC {
     pub waveform_size: c_int,
 }
 
+#[repr(C)]
+pub struct TrackAnalysisV2C {
+    pub duration_sec: f64,
+    pub bpm: f64,
+    pub key_signature: *const c_char,
+    pub waveform_data: *mut f32,
+    pub waveform_size: c_int,
+    pub beat_offset_sec: f64,
+    pub mix_in_sec: f64,
+    pub mix_out_sec: f64,
+    pub loudness_db: f64,
+    pub energy: f32,
+    pub bass_ratio: f32,
+    pub brightness: f32,
+    pub percussiveness: f32,
+}
+
 extern "C" {
     pub fn init_audio_engine(sample_rate: c_int, channels: c_int) -> c_int;
     pub fn cleanup_audio_engine();
@@ -45,6 +62,25 @@ extern "C" {
         waveform_size: c_int,
     );
     pub fn analyze_file(file_path: *const c_char) -> TrackMetadataC;
+    pub fn analyze_file_v2(file_path: *const c_char) -> TrackAnalysisV2C;
+    pub fn free_track_analysis_v2(analysis: TrackAnalysisV2C);
+    pub fn set_automix_profile(
+        mode: c_int,
+        duration_sec: c_double,
+        beat_sync: c_int,
+        bass_swap: c_int,
+    );
+    pub fn set_track_mix_info(
+        slot: c_int,
+        bpm: c_double,
+        beat_offset_sec: c_double,
+        loudness_db: c_double,
+    );
+    pub fn start_smart_transition(
+        from_slot: c_int,
+        to_slot: c_int,
+        target_in_sec: c_double,
+    );
     pub fn get_track_spectrum(slot: c_int, out_buffer: *mut c_float, max_size: c_int) -> c_int;
     pub fn get_audio_devices_json() -> *const c_char;
     pub fn set_audio_device(device_id_hex: *const c_char) -> c_int;
@@ -61,6 +97,8 @@ mod tests {
             assert_eq!(ok, 1);
             assert_eq!(is_track_playing(0), 0);
             assert_eq!(get_mixer_state(), 0);
+            set_automix_profile(1, 10.0, 1, 1);
+            set_track_mix_info(0, 128.0, 0.12, -11.5);
             cleanup_audio_engine();
         }
     }

@@ -13,6 +13,22 @@ typedef struct {
     int waveformSize;
 } TrackMetadataC;
 
+typedef struct {
+    double durationSec;
+    double bpm;
+    const char* keySignature;
+    float* waveformData;
+    int waveformSize;
+    double beatOffsetSec;
+    double mixInSec;
+    double mixOutSec;
+    double loudnessDb;
+    float energy;
+    float bassRatio;
+    float brightness;
+    float percussiveness;
+} TrackAnalysisV2C;
+
 int init_audio_engine(int sample_rate, int channels);
 void cleanup_audio_engine();
 int load_track(int slot, const char* file_path);
@@ -34,6 +50,11 @@ void set_crossfade_duration(double duration_sec);
 void free_track_metadata(TrackMetadataC metadata);
 void set_track_metadata(int slot, double duration, double bpm, const char* key, const float* waveform, int waveform_size);
 TrackMetadataC analyze_file(const char* file_path);
+TrackAnalysisV2C analyze_file_v2(const char* file_path);
+void free_track_analysis_v2(TrackAnalysisV2C analysis);
+void set_automix_profile(int mode, double duration_sec, int beat_sync, int bass_swap);
+void set_track_mix_info(int slot, double bpm, double beat_offset_sec, double loudness_db);
+void start_smart_transition(int from_slot, int to_slot, double target_in_sec);
 int get_track_spectrum(int slot, float* out_buffer, int max_size);
 const char* get_audio_devices_json();
 int set_audio_device(const char* device_id_hex);
