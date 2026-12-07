@@ -7,6 +7,7 @@ fn main() {
         .cpp(true)
         .std("c++17")
         .file("cpp/audio_engine.cpp")
+        .file("cpp/analysis.cpp")
         .include("cpp");
 
     if target_os == "windows" {
@@ -47,4 +48,7 @@ fn main() {
 
     println!("cargo:rerun-if-changed=cpp/audio_engine.cpp");
     println!("cargo:rerun-if-changed=cpp/audio_engine.h");
+    println!("cargo:rerun-if-changed=cpp/dsp.hpp");
+    println!("cargo:rerun-if-changed=cpp/analysis.hpp");
+    println!("cargo:rerun-if-changed=cpp/analysis.cpp");
 }
