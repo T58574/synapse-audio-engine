@@ -1630,16 +1630,30 @@ static void build_deck_rgb_waveform(
 
     ma_decoder_uninit(&dec);
 
-    for (size_t i = 0; i < out_low.size(); i++) {
-        out_low[i] = std::min(1.0f, powf(out_low[i] / max_l, 0.72f));
-        out_mid[i] = std::min(1.0f, powf(out_mid[i] / max_m, 0.72f));
-        out_high[i] = std::min(1.0f, powf(out_high[i] / max_h, 0.72f));
-    }
+    // Normalize using 98th percentile per band (keeps punchy transients & clear breakdowns
+    // instead of squashing loud techno into a flat brick ceiling).
+    auto norm_band = [](std::vector<float>& v) {
+        if (v.empty()) return;
+        std::vector<float> tmp = v;
+        size_t p_idx = std::min(tmp.size() - 1, (size_t)(tmp.size() * 0.98));
+        std::nth_element(tmp.begin(), tmp.begin() + p_idx, tmp.end());
+        float ref = std::max(tmp[p_idx], 1e-4f);
+        for (float& x : v) {
+            x = std::min(1.0f, x / ref);
+        }
+    };
+    norm_band(out_low);
+    norm_band(out_mid);
+    norm_band(out_high);
 }
 
-// Per-beat structural phrase & drop detector on the 50ms 3-band RGB waveform.
-// Finds the true 4-bar (16-beat) square downbeat via Foote checkerboard novelty,
-// locates first kick drop (`drop_in_sec`), and locates the musical outro phrase (`outro_phrase_sec`).
+// Per-beat structural phrase, drop, and post-Drop-1 breakdown detector.
+// Finds:
+//   - true 4-bar (16-beat) square downbeat via Foote checkerboard novelty
+//   - first kick drop (`out_drop_in_sec`)
+//   - DJ mix target (`out_outro_phrase_sec`): prefers Drop 2 right after the first
+//     post-Drop-1 breakdown ("яма" / затишье) so the incoming track enters during the
+//     breakdown and lands its Drop 1 right on Drop 2 with a clean bass swap.
 static void detect_phrase_structure(
     const std::vector<float>& wf_low,
     const std::vector<float>& wf_mid,
@@ -1653,7 +1667,7 @@ static void detect_phrase_structure(
     double& out_refined_offset
 ) {
     out_drop_in_sec = 0.0;
-    out_outro_phrase_sec = duration > 20.0 ? duration * 0.78 : duration * 0.7;
+    out_outro_phrase_sec = duration > 20.0 ? duration * 0.72 : duration * 0.7;
     out_refined_offset = beat_offset_sec;
 
     if (wf_low.size() < 40 || bpm < 50.0 || bin_sec <= 0.0 || duration < 30.0) {
@@ -1662,7 +1676,7 @@ static void detect_phrase_structure(
 
     double beat_sec = 60.0 / bpm;
     int num_beats = (int)std::floor((duration - beat_offset_sec) / beat_sec);
-    if (num_beats < 32) {
+    if (num_beats < 48) {
         return;
     }
 
@@ -1704,7 +1718,7 @@ static void detect_phrase_structure(
         double dl = (l_post - l_pre) / win;
         double dm = (m_post - m_pre) / win;
         double dh = (h_post - h_pre) / win;
-        novelty[b] = fabs(dl) * 1.8 + fabs(dm) * 1.0 + fabs(dh) * 0.9;
+        novelty[b] = fabs(dl) * 2.0 + fabs(dm) * 1.0 + fabs(dh) * 0.9;
     }
 
     // 3. Fold novelty modulo 16 beats (4-bar square) to find true downbeat phase
@@ -1719,49 +1733,94 @@ static void detect_phrase_structure(
         }
     }
 
-    // Compute 75th percentile kick energy across the track
+    auto avg_low = [&](int start_b, int count) -> double {
+        double s = 0.0;
+        int c = 0;
+        for (int k = 0; k < count && (start_b + k) < num_beats; k++) {
+            if (start_b + k >= 0) {
+                s += b_low[start_b + k];
+                c++;
+            }
+        }
+        return c > 0 ? s / c : 0.0;
+    };
+
+    // 75th percentile kick energy across the track (representative full-kick level)
     std::vector<float> sorted_low = b_low;
     std::sort(sorted_low.begin(), sorted_low.end());
     float kick_p75 = sorted_low[(size_t)(sorted_low.size() * 0.75)];
     if (kick_p75 < 0.05f) kick_p75 = 0.05f;
 
-    // 4. Find first kick drop (`drop_in_sec`) snapped to a 16-beat square boundary (within first 35% / 95s)
-    int max_drop_beat = std::min(num_beats - 16, (int)(std::min(95.0, duration * 0.35) / beat_sec));
-    bool starts_with_kick = true;
-    {
-        double init_low = 0.0;
-        int init_n = std::min(16, num_beats);
-        for (int b = 0; b < init_n; b++) init_low += b_low[b];
-        if (init_n > 0 && (init_low / init_n) < kick_p75 * 0.62) {
-            starts_with_kick = false;
-        }
-    }
+    // 4. Find first kick drop (`drop_in_sec`) snapped to a 16-beat square boundary (within first 38% / 100s)
+    int max_drop_beat = std::min(num_beats - 32, (int)(std::min(100.0, duration * 0.38) / beat_sec));
+    int drop1_beat = square_phase;
+    bool starts_with_kick = avg_low(0, std::min(16, num_beats)) >= kick_p75 * 0.62;
 
     if (!starts_with_kick) {
         for (int b = square_phase; b <= max_drop_beat; b += 16) {
-            if (b < 8 || b + 8 >= num_beats) continue;
-            double avg_post = 0.0;
-            for (int k = 0; k < 8; k++) avg_post += b_low[b + k];
-            avg_post /= 8.0;
-            if (avg_post >= kick_p75 * 0.65) {
+            if (b < 8 || b + 16 >= num_beats) continue;
+            if (avg_low(b, 12) >= kick_p75 * 0.65) {
+                drop1_beat = b;
                 out_drop_in_sec = beat_offset_sec + b * beat_sec;
                 break;
             }
         }
     } else {
+        drop1_beat = square_phase;
         out_drop_in_sec = 0.0;
     }
 
-    // 5. Find optimal outro phrase (`outro_phrase_sec`) in [62% .. 88%] of duration on a 16-beat square
-    int min_out_beat = (int)(num_beats * 0.62);
-    int max_out_beat = (int)(num_beats * 0.88);
+    // 5. Find the FIRST post-Drop-1 breakdown ("яма" / затишье) and the Drop 2 right after it!
+    // Scan after Drop 1 has played at least 32 beats (8 bars) and at least 26% of duration,
+    // up to 78% of duration.
+    int min_bd_beat = std::max(drop1_beat + 32, (int)(num_beats * 0.26));
+    int max_bd_beat = (int)(num_beats * 0.78);
+    int breakdown_beat = -1;
+    for (int b = square_phase; b <= max_bd_beat; b += 16) {
+        if (b < min_bd_beat || b + 16 >= num_beats) continue;
+        double pre_kick = avg_low(b - 16, 16);
+        double cur_kick = avg_low(b, 12);
+        // Clear breakdown: strong kick before this square, and kick drops sharply here
+        bool is_kick_hole = (pre_kick >= kick_p75 * 0.58) && (cur_kick <= kick_p75 * 0.48);
+        bool is_sharp_dip = (pre_kick >= kick_p75 * 0.62) && (cur_kick <= pre_kick * 0.58);
+        if (is_kick_hole || is_sharp_dip) {
+            breakdown_beat = b;
+            break;
+        }
+    }
+
+    if (breakdown_beat > 0) {
+        // Scan forward up to 80 beats (20 bars) from breakdown start for Drop 2 (kick return)
+        int drop2_beat = -1;
+        int max_d2 = std::min(num_beats - 16, breakdown_beat + 80);
+        for (int b = breakdown_beat + 16; b <= max_d2; b += 16) {
+            if (avg_low(b, 12) >= kick_p75 * 0.65) {
+                drop2_beat = b;
+                break;
+            }
+        }
+        if (drop2_beat > 0) {
+            // Perfect DJ cue: transition midpoint (bass swap & incoming Drop 1) lands RIGHT on Drop 2,
+            // so Track 2 enters during the breakdown ("яма") and builds directly into the double drop!
+            out_outro_phrase_sec = beat_offset_sec + drop2_beat * beat_sec;
+            return;
+        } else {
+            // Breakdown leads straight to outro: enter at breakdown start, swap 16 beats later
+            int target_b = std::min(num_beats - 16, breakdown_beat + 16);
+            out_outro_phrase_sec = beat_offset_sec + target_b * beat_sec;
+            return;
+        }
+    }
+
+    // 6. Fallback for minimal/hypnotic tracks without a deep breakdown:
+    // find strongest 16-beat energy strip-down in [55% .. 85%] of duration.
+    int min_out_beat = (int)(num_beats * 0.55);
+    int max_out_beat = (int)(num_beats * 0.85);
     int best_out_beat = -1;
     double best_out_score = -1.0;
 
     for (int b = square_phase; b <= max_out_beat; b += 16) {
         if (b < min_out_beat || b + 16 >= num_beats) continue;
-        // Prefer squares where overall mid/high density steps down (classic techno outro/strip-down)
-        // OR strong structural novelty boundary in the last third
         double pre_e = 0.0, post_e = 0.0;
         for (int k = 1; k <= 16 && (b - k) >= 0; k++) {
             pre_e += b_low[b - k] + b_mid[b - k] + b_high[b - k];
@@ -1780,8 +1839,7 @@ static void detect_phrase_structure(
     if (best_out_beat > 0) {
         out_outro_phrase_sec = beat_offset_sec + best_out_beat * beat_sec;
     } else {
-        // Fallback: last 16-beat square before 82% of duration
-        int target_b = (int)(num_beats * 0.80);
+        int target_b = (int)(num_beats * 0.72);
         int snapped_b = square_phase + ((target_b - square_phase) / 16) * 16;
         out_outro_phrase_sec = beat_offset_sec + std::max(16, snapped_b) * beat_sec;
     }
@@ -1807,7 +1865,7 @@ int load_track(int slot, const char* file_path) {
 
     TrackState& ts = g_tracks[slot];
     std::vector<float> rgb_low, rgb_mid, rgb_high;
-    build_deck_rgb_waveform(file_path, rgb_low, rgb_mid, rgb_high, 0.05);
+    build_deck_rgb_waveform(file_path, rgb_low, rgb_mid, rgb_high, 0.02);
 
     std::lock_guard<std::mutex> lock(ts.mtx);
     if (ts.has_decoder && ts.decoder) {
@@ -1837,7 +1895,7 @@ int load_track(int slot, const char* file_path) {
     ts.wf_low = std::move(rgb_low);
     ts.wf_mid = std::move(rgb_mid);
     ts.wf_high = std::move(rgb_high);
-    ts.wf_bin_sec = 0.05;
+    ts.wf_bin_sec = 0.02;
     ts.drop_in_sec = 0.0;
     ts.outro_phrase_sec = duration > 20.0 ? duration * 0.78 : duration * 0.7;
     ts.is_preloaded = false;
@@ -2158,15 +2216,15 @@ int preload_track(int slot, const char* file_path, double bpm, double beat_offse
     double duration = compute_decoder_duration(new_decoder);
 
     std::vector<float> rgb_low, rgb_mid, rgb_high;
-    build_deck_rgb_waveform(file_path, rgb_low, rgb_mid, rgb_high, 0.05);
+    build_deck_rgb_waveform(file_path, rgb_low, rgb_mid, rgb_high, 0.02);
 
     double clean_bpm = (bpm >= 40.0 && bpm <= 250.0) ? bpm : 120.0;
     double clean_off = beat_offset_sec >= 0.0 ? beat_offset_sec : 0.0;
     double drop_in = 0.0;
-    double outro_phrase = duration > 20.0 ? duration * 0.78 : duration * 0.7;
+    double outro_phrase = duration > 20.0 ? duration * 0.72 : duration * 0.7;
     double ref_off = clean_off;
     detect_phrase_structure(
-        rgb_low, rgb_mid, rgb_high, 0.05, duration, clean_bpm, clean_off,
+        rgb_low, rgb_mid, rgb_high, 0.02, duration, clean_bpm, clean_off,
         drop_in, outro_phrase, ref_off
     );
 
@@ -2207,7 +2265,7 @@ int preload_track(int slot, const char* file_path, double bpm, double beat_offse
         ts.wf_low = std::move(rgb_low);
         ts.wf_mid = std::move(rgb_mid);
         ts.wf_high = std::move(rgb_high);
-        ts.wf_bin_sec = 0.05;
+        ts.wf_bin_sec = 0.02;
         ts.eq.bass_gain = 1.0f;
         ts.eq.mid_gain = 1.0f;
         ts.eq.treble_gain = 1.0f;
@@ -2319,11 +2377,16 @@ int get_deck_waveform_window(
     for (int i = 0; i < num_bins; i++) {
         double t = start_sec + (i + 0.5) * step_sec;
         if (t < 0.0) continue;
-        int idx = (int)std::floor(t / ts.wf_bin_sec);
-        if (idx >= 0 && (size_t)idx < n) {
-            out_low[i] = ts.wf_low[idx];
-            out_mid[i] = ts.wf_mid[idx];
-            out_high[i] = ts.wf_high[idx];
+        double fidx = t / ts.wf_bin_sec;
+        int idx0 = (int)std::floor(fidx);
+        double frac = fidx - (double)idx0;
+        if (idx0 >= 0 && (size_t)idx0 < n) {
+            int idx1 = ((size_t)(idx0 + 1) < n) ? (idx0 + 1) : idx0;
+            float w1 = (float)frac;
+            float w0 = 1.0f - w1;
+            out_low[i] = ts.wf_low[idx0] * w0 + ts.wf_low[idx1] * w1;
+            out_mid[i] = ts.wf_mid[idx0] * w0 + ts.wf_mid[idx1] * w1;
+            out_high[i] = ts.wf_high[idx0] * w0 + ts.wf_high[idx1] * w1;
         }
     }
     return num_bins;
