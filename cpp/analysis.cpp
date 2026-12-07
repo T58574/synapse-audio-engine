@@ -27,6 +27,7 @@
 #define M_PI 3.14159265358979323846
 #endif
 
+#include "signalsmith-linear/fft.h"
 #include "analysis.hpp"
 #include "audio_engine.h"
 

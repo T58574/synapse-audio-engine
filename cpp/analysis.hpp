@@ -4,6 +4,14 @@
 #include <complex>
 #include "miniaudio.h"
 
+extern int g_sample_rate;
+void engine_log(const char* level, const char* fmt, ...);
+#ifndef ENGINE_LOGI
+#define ENGINE_LOGI(...) engine_log("INFO", __VA_ARGS__)
+#define ENGINE_LOGW(...) engine_log("WARN", __VA_ARGS__)
+#define ENGINE_LOGE(...) engine_log("ERROR", __VA_ARGS__)
+#endif
+
 struct AudioAnalysisResult {
     double duration = 0.0;
     double bpm = 120.0;

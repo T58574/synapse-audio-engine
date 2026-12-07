@@ -67,7 +67,7 @@ static void engine_log_open() {
 #endif
 }
 
-static void engine_log(const char* level, const char* fmt, ...) {
+void engine_log(const char* level, const char* fmt, ...) {
     va_list args1;
     va_start(args1, fmt);
     va_list args2;
@@ -203,7 +203,7 @@ struct PendingTransition {
 };
 static PendingTransition g_pending_transition;
 static std::mutex g_pending_mtx;
-static int g_sample_rate = 44100;
+int g_sample_rate = 44100;
 static int g_channels = 2;
 
 
