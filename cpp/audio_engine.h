@@ -45,6 +45,9 @@ typedef struct {
     double transitionProgress;
     int transitionBars;
     int transitionMode;
+    double dropInSec;
+    double outroPhraseSec;
+    int isPreloaded;
 } DeckLiveStateC;
 
 int init_audio_engine(int sample_rate, int channels);
@@ -73,6 +76,7 @@ void free_track_analysis_v2(TrackAnalysisV2C analysis);
 void set_automix_profile(int mode, double duration_sec, int beat_sync, int bass_swap);
 void set_automix_bars(int bars);
 void set_track_mix_info(int slot, double bpm, double beat_offset_sec, double loudness_db);
+int preload_track(int slot, const char* file_path, double bpm, double beat_offset_sec, double loudness_db);
 void start_smart_transition(int from_slot, int to_slot, double target_in_sec);
 DeckLiveStateC get_deck_live_state(int slot);
 int get_deck_waveform_window(

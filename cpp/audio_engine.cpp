@@ -403,6 +403,9 @@ struct TrackState {
     std::vector<float> wf_mid;
     std::vector<float> wf_high;
     double wf_bin_sec = 0.05;
+    double drop_in_sec = 0.0;
+    double outro_phrase_sec = 0.0;
+    bool is_preloaded = false;
     float mix_volume = 1.0f;
     std::vector<float> recent_samples;
     int recent_ptr = 0;
@@ -756,8 +759,20 @@ static void analyze_audio_v2(const char* file_path, AudioAnalysisResult& out) {
         ma_decoder_uninit(&dec);
         return;
     }
+    // Low-pass filter (< 150 Hz) to isolate the kick drum before BPM/beatgrid onset detection
+    std::vector<float> kick_buf(mono_buf.size());
+    {
+        float alpha_kick = (float)exp(-2.0 * M_PI * 150.0 / (double)dec.outputSampleRate);
+        float lp1 = 0.0f, lp2 = 0.0f;
+        for (size_t i = 0; i < mono_buf.size(); ++i) {
+            lp1 = lp1 + (1.0f - alpha_kick) * (mono_buf[i] - lp1);
+            lp2 = lp2 + (1.0f - alpha_kick) * (lp1 - lp2);
+            kick_buf[i] = lp2;
+        }
+    }
+
     std::vector<float> env(env_size);
-    const float* src = mono_buf.data();
+    const float* src = kick_buf.data();
     float* dst = env.data();
     float inv_ratio = 1.0f / downsample_ratio;
 
@@ -812,7 +827,7 @@ static void analyze_audio_v2(const char* file_path, AudioAnalysisResult& out) {
     }
 
     int half_lag = best_lag / 2;
-    if (half_lag >= min_lag && corrs[half_lag] > max_corr * 0.7) {
+    if (half_lag >= min_lag && corrs[half_lag] > max_corr * 0.55) {
         best_lag = half_lag;
     }
 
@@ -834,8 +849,8 @@ static void analyze_audio_v2(const char* file_path, AudioAnalysisResult& out) {
     if (fractional_lag > 0.0) {
         calc_bpm = 60.0 * actual_env_fs / fractional_lag;
     }
-    while (calc_bpm < 70.0) calc_bpm *= 2.0;
-    while (calc_bpm > 180.0) calc_bpm /= 2.0;
+    while (calc_bpm < 85.0) calc_bpm *= 2.0;
+    while (calc_bpm > 175.0) calc_bpm /= 2.0;
     out.bpm = std::round(calc_bpm * 10.0) / 10.0;
     if (out.bpm < 40.0 || out.bpm > 250.0 || std::isnan(out.bpm)) {
         out.bpm = 120.0;
@@ -1216,6 +1231,24 @@ static void audio_callback(ma_device* pDevice, void* pOutput, const void* pInput
                 double start_tempo = 1.0;
                 g_sync_master_active = false;
 
+                // Auto-choose optimal phrase length (8 or 16 bars) & align incoming drop to swap bar
+                int chosen_bars = g_automix_bars;
+                if (from_playing && g_automix_mode == 1 && to_bpm >= 50.0) {
+                    double to_bar_sec = 4.0 * (60.0 / to_bpm);
+                    double drop_in = ts_to.drop_in_sec;
+                    if (drop_in >= to_bar_sec * 3.5 && drop_in <= to_bar_sec * 24.0) {
+                        // Incoming track has a real intro before its first drop:
+                        // Choose 8 or 16 bars and cue so its drop lands right at the bass-swap midpoint (t = 0.5)!
+                        chosen_bars = (drop_in >= to_bar_sec * 7.0) ? 16 : 8;
+                        double half_mix_sec = (chosen_bars * 0.5) * to_bar_sec;
+                        seek_to = std::max(0.0, drop_in - half_mix_sec);
+                    } else {
+                        // Track starts with kick immediately: 8-bar club blend with LOW KILL entry
+                        chosen_bars = 8;
+                    }
+                    g_automix_bars = chosen_bars;
+                }
+
                 if (from_playing && g_automix_beat_sync && from_bpm >= 50.0 && to_bpm >= 50.0) {
                     // Support half-time / double-time BPM matching
                     double adj_to_bpm = to_bpm;
@@ -1273,6 +1306,7 @@ static void audio_callback(ma_device* pDevice, void* pOutput, const void* pInput
                     ts_to.eq.reset();
                 }
                 ts_to.is_playing = true;
+                ts_to.is_preloaded = false;
 
                 if (from_playing) {
                     g_crossfade_elapsed = 0.0;
@@ -1603,6 +1637,156 @@ static void build_deck_rgb_waveform(
     }
 }
 
+// Per-beat structural phrase & drop detector on the 50ms 3-band RGB waveform.
+// Finds the true 4-bar (16-beat) square downbeat via Foote checkerboard novelty,
+// locates first kick drop (`drop_in_sec`), and locates the musical outro phrase (`outro_phrase_sec`).
+static void detect_phrase_structure(
+    const std::vector<float>& wf_low,
+    const std::vector<float>& wf_mid,
+    const std::vector<float>& wf_high,
+    double bin_sec,
+    double duration,
+    double bpm,
+    double beat_offset_sec,
+    double& out_drop_in_sec,
+    double& out_outro_phrase_sec,
+    double& out_refined_offset
+) {
+    out_drop_in_sec = 0.0;
+    out_outro_phrase_sec = duration > 20.0 ? duration * 0.78 : duration * 0.7;
+    out_refined_offset = beat_offset_sec;
+
+    if (wf_low.size() < 40 || bpm < 50.0 || bin_sec <= 0.0 || duration < 30.0) {
+        return;
+    }
+
+    double beat_sec = 60.0 / bpm;
+    int num_beats = (int)std::floor((duration - beat_offset_sec) / beat_sec);
+    if (num_beats < 32) {
+        return;
+    }
+
+    // 1. Sample per-beat (kick, mid, high) energy vectors
+    std::vector<float> b_low(num_beats, 0.0f);
+    std::vector<float> b_mid(num_beats, 0.0f);
+    std::vector<float> b_high(num_beats, 0.0f);
+    for (int b = 0; b < num_beats; b++) {
+        double t0 = beat_offset_sec + b * beat_sec;
+        double t1 = t0 + beat_sec;
+        int i0 = std::max(0, (int)std::floor(t0 / bin_sec));
+        int i1 = std::min((int)wf_low.size() - 1, (int)std::ceil(t1 / bin_sec));
+        if (i1 < i0) continue;
+        float sl = 0.0f, sm = 0.0f, sh = 0.0f;
+        int cnt = 0;
+        for (int i = i0; i <= i1; i++) {
+            sl += wf_low[i];
+            sm += wf_mid[i];
+            sh += wf_high[i];
+            cnt++;
+        }
+        if (cnt > 0) {
+            b_low[b] = sl / cnt;
+            b_mid[b] = sm / cnt;
+            b_high[b] = sh / cnt;
+        }
+    }
+
+    // 2. Foote checkerboard novelty (8 beats before vs 8 beats after) -> peaks on square boundaries
+    std::vector<double> novelty(num_beats, 0.0);
+    const int win = 8;
+    for (int b = win; b + win < num_beats; b++) {
+        double l_pre = 0, m_pre = 0, h_pre = 0;
+        double l_post = 0, m_post = 0, h_post = 0;
+        for (int k = 1; k <= win; k++) {
+            l_pre += b_low[b - k]; m_pre += b_mid[b - k]; h_pre += b_high[b - k];
+            l_post += b_low[b + k - 1]; m_post += b_mid[b + k - 1]; h_post += b_high[b + k - 1];
+        }
+        double dl = (l_post - l_pre) / win;
+        double dm = (m_post - m_pre) / win;
+        double dh = (h_post - h_pre) / win;
+        novelty[b] = fabs(dl) * 1.8 + fabs(dm) * 1.0 + fabs(dh) * 0.9;
+    }
+
+    // 3. Fold novelty modulo 16 beats (4-bar square) to find true downbeat phase
+    double phase_sum[16] = {0};
+    for (int b = win; b + win < num_beats; b++) {
+        phase_sum[b % 16] += novelty[b];
+    }
+    int square_phase = 0;
+    for (int p = 1; p < 16; p++) {
+        if (phase_sum[p] > phase_sum[square_phase]) {
+            square_phase = p;
+        }
+    }
+
+    // Compute 75th percentile kick energy across the track
+    std::vector<float> sorted_low = b_low;
+    std::sort(sorted_low.begin(), sorted_low.end());
+    float kick_p75 = sorted_low[(size_t)(sorted_low.size() * 0.75)];
+    if (kick_p75 < 0.05f) kick_p75 = 0.05f;
+
+    // 4. Find first kick drop (`drop_in_sec`) snapped to a 16-beat square boundary (within first 35% / 95s)
+    int max_drop_beat = std::min(num_beats - 16, (int)(std::min(95.0, duration * 0.35) / beat_sec));
+    bool starts_with_kick = true;
+    {
+        double init_low = 0.0;
+        int init_n = std::min(16, num_beats);
+        for (int b = 0; b < init_n; b++) init_low += b_low[b];
+        if (init_n > 0 && (init_low / init_n) < kick_p75 * 0.62) {
+            starts_with_kick = false;
+        }
+    }
+
+    if (!starts_with_kick) {
+        for (int b = square_phase; b <= max_drop_beat; b += 16) {
+            if (b < 8 || b + 8 >= num_beats) continue;
+            double avg_post = 0.0;
+            for (int k = 0; k < 8; k++) avg_post += b_low[b + k];
+            avg_post /= 8.0;
+            if (avg_post >= kick_p75 * 0.65) {
+                out_drop_in_sec = beat_offset_sec + b * beat_sec;
+                break;
+            }
+        }
+    } else {
+        out_drop_in_sec = 0.0;
+    }
+
+    // 5. Find optimal outro phrase (`outro_phrase_sec`) in [62% .. 88%] of duration on a 16-beat square
+    int min_out_beat = (int)(num_beats * 0.62);
+    int max_out_beat = (int)(num_beats * 0.88);
+    int best_out_beat = -1;
+    double best_out_score = -1.0;
+
+    for (int b = square_phase; b <= max_out_beat; b += 16) {
+        if (b < min_out_beat || b + 16 >= num_beats) continue;
+        // Prefer squares where overall mid/high density steps down (classic techno outro/strip-down)
+        // OR strong structural novelty boundary in the last third
+        double pre_e = 0.0, post_e = 0.0;
+        for (int k = 1; k <= 16 && (b - k) >= 0; k++) {
+            pre_e += b_low[b - k] + b_mid[b - k] + b_high[b - k];
+        }
+        for (int k = 0; k < 16 && (b + k) < num_beats; k++) {
+            post_e += b_low[b + k] + b_mid[b + k] + b_high[b + k];
+        }
+        double drop_down = std::max(0.0, (pre_e - post_e) / 16.0);
+        double score = drop_down * 2.0 + novelty[b];
+        if (score > best_out_score) {
+            best_out_score = score;
+            best_out_beat = b;
+        }
+    }
+
+    if (best_out_beat > 0) {
+        out_outro_phrase_sec = beat_offset_sec + best_out_beat * beat_sec;
+    } else {
+        // Fallback: last 16-beat square before 82% of duration
+        int target_b = (int)(num_beats * 0.80);
+        int snapped_b = square_phase + ((target_b - square_phase) / 16) * 16;
+        out_outro_phrase_sec = beat_offset_sec + std::max(16, snapped_b) * beat_sec;
+    }
+}
+
 int load_track(int slot, const char* file_path) {
     ENGINE_LOGI("load_track slot=%d path=%s", slot, file_path);
     engine_log_open();
@@ -1654,6 +1838,9 @@ int load_track(int slot, const char* file_path) {
     ts.wf_mid = std::move(rgb_mid);
     ts.wf_high = std::move(rgb_high);
     ts.wf_bin_sec = 0.05;
+    ts.drop_in_sec = 0.0;
+    ts.outro_phrase_sec = duration > 20.0 ? duration * 0.78 : duration * 0.7;
+    ts.is_preloaded = false;
     ts.beat_offset_sec = 0.0;
     ts.loudness_db = -14.0;
     ts.gain_comp = 1.0f;
@@ -1943,8 +2130,109 @@ void set_track_mix_info(int slot, double bpm, double beat_offset_sec, double lou
     if (diff_db < -6.0) diff_db = -6.0;
     if (diff_db > 6.0) diff_db = 6.0;
     ts.gain_comp = powf(10.0f, (float)(diff_db / 20.0));
-    ENGINE_LOGI("set_track_mix_info slot=%d bpm=%.1f beat_off=%.3fs loudness=%.1fdB gain_comp=%.3f",
-                slot, ts.bpm, ts.beat_offset_sec, ts.loudness_db, ts.gain_comp);
+    if (!ts.wf_low.empty() && ts.duration > 30.0) {
+        double drop_in = 0.0, outro_phrase = ts.duration * 0.78, ref_off = ts.beat_offset_sec;
+        detect_phrase_structure(
+            ts.wf_low, ts.wf_mid, ts.wf_high, ts.wf_bin_sec,
+            ts.duration, ts.bpm, ts.beat_offset_sec,
+            drop_in, outro_phrase, ref_off
+        );
+        ts.drop_in_sec = drop_in;
+        ts.outro_phrase_sec = outro_phrase;
+        ts.beat_offset_sec = ref_off;
+    }
+    ENGINE_LOGI("set_track_mix_info slot=%d bpm=%.1f beat_off=%.3fs drop_in=%.1fs outro=%.1fs loudness=%.1fdB",
+                slot, ts.bpm, ts.beat_offset_sec, ts.drop_in_sec, ts.outro_phrase_sec, ts.loudness_db);
+}
+
+// Lock-free background preloader: decodes file, builds 50ms RGB waveform, and computes
+// phrase/drop structure completely OUTSIDE the audio mutex, then swaps pointers in microseconds!
+int preload_track(int slot, const char* file_path, double bpm, double beat_offset_sec, double loudness_db) {
+    if (slot < 0 || slot > 1 || !file_path) return 0;
+
+    ma_decoder* new_decoder = new ma_decoder();
+    if (init_decoder_fixed(file_path, new_decoder) != MA_SUCCESS) {
+        delete new_decoder;
+        return 0;
+    }
+    double duration = compute_decoder_duration(new_decoder);
+
+    std::vector<float> rgb_low, rgb_mid, rgb_high;
+    build_deck_rgb_waveform(file_path, rgb_low, rgb_mid, rgb_high, 0.05);
+
+    double clean_bpm = (bpm >= 40.0 && bpm <= 250.0) ? bpm : 120.0;
+    double clean_off = beat_offset_sec >= 0.0 ? beat_offset_sec : 0.0;
+    double drop_in = 0.0;
+    double outro_phrase = duration > 20.0 ? duration * 0.78 : duration * 0.7;
+    double ref_off = clean_off;
+    detect_phrase_structure(
+        rgb_low, rgb_mid, rgb_high, 0.05, duration, clean_bpm, clean_off,
+        drop_in, outro_phrase, ref_off
+    );
+
+    double diff_db = -14.0 - loudness_db;
+    if (diff_db < -6.0) diff_db = -6.0;
+    if (diff_db > 6.0) diff_db = 6.0;
+    float gain_comp = powf(10.0f, (float)(diff_db / 20.0));
+
+    ma_decoder* old_decoder = nullptr;
+    {
+        TrackState& ts = g_tracks[slot];
+        std::lock_guard<std::mutex> lock(ts.mtx);
+        if (ts.is_playing) {
+            // Safety guard: never clobber a currently playing deck!
+            ma_decoder_uninit(new_decoder);
+            delete new_decoder;
+            return 0;
+        }
+        if (ts.has_decoder && ts.decoder) {
+            old_decoder = ts.decoder;
+        }
+        ts.decoder = new_decoder;
+        ts.has_decoder = true;
+        ts.duration = duration;
+        ts.stretch.presetDefault(2, g_sample_rate);
+        ts.stretch_initialized = true;
+        ts.is_playing = false;
+        ts.is_preloaded = true;
+        ts.seek_position = -1.0;
+        ts.tempo_ratio = 1.0;
+        ts.pitch_semi = 0.0;
+        ts.bpm = clean_bpm;
+        ts.beat_offset_sec = ref_off;
+        ts.loudness_db = loudness_db;
+        ts.gain_comp = gain_comp;
+        ts.drop_in_sec = drop_in;
+        ts.outro_phrase_sec = outro_phrase;
+        ts.wf_low = std::move(rgb_low);
+        ts.wf_mid = std::move(rgb_mid);
+        ts.wf_high = std::move(rgb_high);
+        ts.wf_bin_sec = 0.05;
+        ts.eq.bass_gain = 1.0f;
+        ts.eq.mid_gain = 1.0f;
+        ts.eq.treble_gain = 1.0f;
+        ts.eq.configure((float)g_sample_rate);
+        ts.eq.reset();
+        ts.recent_samples.assign(1024, 0.0f);
+        ts.recent_ptr = 0;
+        for (int b = 0; b < 10; b++) {
+            ts.eq10[b].reset();
+            ts.eq10[b].init_peaking((float)g_sample_rate, EQ_FREQS[b], 1.414f, ts.eq10_gains[b]);
+        }
+        ts.limiter.reset();
+        ts.reverb.reset();
+        ts.bass_enhancer.reset();
+        ts.exciter.reset();
+    }
+
+    if (old_decoder) {
+        ma_decoder_uninit(old_decoder);
+        delete old_decoder;
+    }
+
+    ENGINE_LOGI("preload_track OK slot=%d dur=%.1fs bpm=%.1f drop_in=%.1fs outro=%.1fs",
+                slot, duration, clean_bpm, drop_in, outro_phrase);
+    return 1;
 }
 
 void set_automix_bars(int bars) {
@@ -1996,6 +2284,9 @@ DeckLiveStateC get_deck_live_state(int slot) {
     st.eqTreble = ts.eq.cur_treble;
     st.mixVolume = ts.mix_volume;
     st.isPlaying = ts.is_playing ? 1 : 0;
+    st.dropInSec = ts.drop_in_sec;
+    st.outroPhraseSec = ts.outro_phrase_sec;
+    st.isPreloaded = ts.is_preloaded ? 1 : 0;
     if (ts.has_decoder && ts.decoder && ts.decoder->outputSampleRate > 0) {
         ma_uint64 cur = 0;
         ma_decoder_get_cursor_in_pcm_frames(ts.decoder, &cur);

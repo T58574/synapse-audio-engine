@@ -44,6 +44,9 @@ pub struct DeckLiveStateC {
     pub transition_progress: f64,
     pub transition_bars: c_int,
     pub transition_mode: c_int,
+    pub drop_in_sec: f64,
+    pub outro_phrase_sec: f64,
+    pub is_preloaded: c_int,
 }
 
 extern "C" {
@@ -97,6 +100,13 @@ extern "C" {
         beat_offset_sec: c_double,
         loudness_db: c_double,
     );
+    pub fn preload_track(
+        slot: c_int,
+        file_path: *const c_char,
+        bpm: c_double,
+        beat_offset_sec: c_double,
+        loudness_db: c_double,
+    ) -> c_int;
     pub fn start_smart_transition(
         from_slot: c_int,
         to_slot: c_int,
