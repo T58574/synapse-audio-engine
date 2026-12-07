@@ -1184,6 +1184,19 @@ static void get_audio_frames(TrackState& ts, float* out_buffer, int frame_count,
     }
 }
 
+static double get_audible_position_locked(const TrackState& ts) {
+    if (!ts.has_decoder || !ts.decoder || ts.decoder->outputSampleRate == 0) return 0.0;
+    ma_uint64 cur = 0;
+    ma_decoder_get_cursor_in_pcm_frames(ts.decoder, &cur);
+    double pos = (double)cur / (double)ts.decoder->outputSampleRate;
+    if (ts.stretch_initialized && (ts.tempo_ratio != 1.0 || ts.pitch_semi != 0.0)) {
+        double lat_frames = (double)ts.stretch.inputLatency() + ts.tempo_ratio * (double)ts.stretch.outputLatency();
+        pos -= lat_frames / (double)ts.decoder->outputSampleRate;
+        if (pos < 0.0) pos = 0.0;
+    }
+    return pos;
+}
+
 static double g_actual_crossfade_duration = 8.0;
 
 static void audio_callback(ma_device* pDevice, void* pOutput, const void* pInput, ma_uint32 frameCount) {
@@ -1217,9 +1230,7 @@ static void audio_callback(ma_device* pDevice, void* pOutput, const void* pInput
                 from_bpm = g_tracks[from_slot].bpm;
                 from_beat_off = g_tracks[from_slot].beat_offset_sec;
                 if (g_tracks[from_slot].has_decoder && g_tracks[from_slot].decoder && g_tracks[from_slot].decoder->outputSampleRate > 0) {
-                    ma_uint64 cur = 0;
-                    ma_decoder_get_cursor_in_pcm_frames(g_tracks[from_slot].decoder, &cur);
-                    from_pos = (double)cur / g_tracks[from_slot].decoder->outputSampleRate;
+                    from_pos = get_audible_position_locked(g_tracks[from_slot]);
                 }
             }
 
@@ -1265,9 +1276,9 @@ static void audio_callback(ma_device* pDevice, void* pOutput, const void* pInput
                         g_sync_master_active = true;
                     }
 
-                    // Sample-accurate beat phase alignment
+                    // Sample-accurate beat phase alignment using synced beat period
                     double from_period = 60.0 / from_bpm;
-                    double to_period = 60.0 / to_bpm;
+                    double to_period = 60.0 / adj_to_bpm;
                     double from_phase = fmod(from_pos - from_beat_off, from_period);
                     if (from_phase < 0.0) from_phase += from_period;
                     double phase_frac = from_phase / from_period;
@@ -1275,9 +1286,15 @@ static void audio_callback(ma_device* pDevice, void* pOutput, const void* pInput
                     double base_beats = std::floor((seek_to - ts_to.beat_offset_sec) / to_period);
                     if (base_beats < 0.0) base_beats = 0.0;
                     double aligned = ts_to.beat_offset_sec + (base_beats + phase_frac) * to_period;
-                    if (aligned >= 0.0 && aligned < ts_to.duration * 0.5) {
+                    if (aligned >= 0.0 && aligned < ts_to.duration * 0.65) {
                         seek_to = aligned;
                     }
+                }
+
+                // Compensate Signalsmith Stretch pipeline latency when starting with tempo_ratio != 1.0
+                if (ts_to.stretch_initialized && start_tempo != 1.0 && ts_to.decoder->outputSampleRate > 0) {
+                    double lat_frames = (double)ts_to.stretch.inputLatency() + start_tempo * (double)ts_to.stretch.outputLatency();
+                    seek_to += lat_frames / (double)ts_to.decoder->outputSampleRate;
                 }
 
                 // Seek immediately on this exact callback frame
@@ -1351,19 +1368,40 @@ static void audio_callback(ma_device* pDevice, void* pOutput, const void* pInput
 
         if (g_automix_mode == 1) {
             // LongBlend (Techno / Club):
-            // 1. Dual-deck Master-Sync glide: both decks share the exact same master_bpm(t)
-            //    so kicks NEVER drift out of phase across 4/8/16 bars!
+            // 1. Dual-deck Master-Sync glide + Real-Time Beatlock PLL (like VirtualDJ Auto-Sync):
+            //    Both decks share master_bpm(t), and a gentle proportional phase-lock loop
+            //    keeps the incoming kick phase magnetically locked to the outgoing beatgrid (<1ms).
             if (g_automix_beat_sync && g_sync_master_active && g_sync_from_bpm > 40.0 && g_sync_to_bpm > 40.0) {
                 double master_bpm = g_sync_from_bpm + (g_sync_to_bpm - g_sync_from_bpm) * active_t;
                 double out_ratio = master_bpm / g_sync_from_bpm;
                 double in_ratio = master_bpm / g_sync_to_bpm;
+
+                double out_pos = 0.0, out_off = 0.0;
+                double in_pos = 0.0, in_off = 0.0;
                 {
                     std::lock_guard<std::mutex> lock_out(g_tracks[out_slot].mtx);
+                    out_pos = get_audible_position_locked(g_tracks[out_slot]);
+                    out_off = g_tracks[out_slot].beat_offset_sec;
                     g_tracks[out_slot].tempo_ratio = out_ratio;
                 }
                 {
                     std::lock_guard<std::mutex> lock_in(g_tracks[in_slot].mtx);
-                    g_tracks[in_slot].tempo_ratio = in_ratio;
+                    in_pos = get_audible_position_locked(g_tracks[in_slot]);
+                    in_off = g_tracks[in_slot].beat_offset_sec;
+
+                    double out_period = 60.0 / g_sync_from_bpm;
+                    double in_period = 60.0 / g_sync_to_bpm;
+                    double p_out = fmod(out_pos - out_off, out_period) / out_period;
+                    if (p_out < 0.0) p_out += 1.0;
+                    double p_in = fmod(in_pos - in_off, in_period) / in_period;
+                    if (p_in < 0.0) p_in += 1.0;
+
+                    double err = p_out - p_in;
+                    if (err > 0.5) err -= 1.0;
+                    if (err < -0.5) err += 1.0;
+                    // Gentle PLL nudge (+/-2.5% max) pulls beat ticks into exact vertical alignment
+                    double nudge = std::max(-0.025, std::min(0.025, err * 0.25));
+                    g_tracks[in_slot].tempo_ratio = in_ratio * (1.0 + nudge);
                 }
             }
 
@@ -1675,6 +1713,34 @@ static void detect_phrase_structure(
     }
 
     double beat_sec = 60.0 / bpm;
+
+    // 0. Refine beat_offset_sec directly from low-band kick transients on the high-res waveform
+    //    so beatgrid lines sit dead-center on actual kick attacks (even for legacy DB tracks).
+    if (bin_sec > 0.0 && bin_sec <= 0.025 && wf_low.size() > 200) {
+        int phase_bins = std::max(16, (int)std::round(beat_sec / bin_sec));
+        std::vector<double> phase_hist(phase_bins, 0.0);
+        size_t start_i = std::min(wf_low.size() - 1, (size_t)(wf_low.size() * 0.12));
+        size_t end_i = std::min(wf_low.size() - 1, (size_t)(wf_low.size() * 0.85));
+        for (size_t i = std::max<size_t>(1, start_i); i < end_i; i++) {
+            float diff = wf_low[i] - wf_low[i - 1];
+            if (diff > 0.0f) {
+                double t = (double)i * bin_sec;
+                double frac = fmod(t, beat_sec) / beat_sec;
+                if (frac < 0.0) frac += 1.0;
+                int pb = (int)(frac * phase_bins) % phase_bins;
+                phase_hist[pb] += (double)diff;
+            }
+        }
+        int best_pb = 0;
+        for (int p = 1; p < phase_bins; p++) {
+            if (phase_hist[p] > phase_hist[best_pb]) best_pb = p;
+        }
+        if (phase_hist[best_pb] > 0.0) {
+            out_refined_offset = ((double)best_pb / (double)phase_bins) * beat_sec;
+            beat_offset_sec = out_refined_offset;
+        }
+    }
+
     int num_beats = (int)std::floor((duration - beat_offset_sec) / beat_sec);
     if (num_beats < 48) {
         return;
@@ -1865,7 +1931,7 @@ int load_track(int slot, const char* file_path) {
 
     TrackState& ts = g_tracks[slot];
     std::vector<float> rgb_low, rgb_mid, rgb_high;
-    build_deck_rgb_waveform(file_path, rgb_low, rgb_mid, rgb_high, 0.02);
+    build_deck_rgb_waveform(file_path, rgb_low, rgb_mid, rgb_high, 0.005);
 
     std::lock_guard<std::mutex> lock(ts.mtx);
     if (ts.has_decoder && ts.decoder) {
@@ -1895,7 +1961,7 @@ int load_track(int slot, const char* file_path) {
     ts.wf_low = std::move(rgb_low);
     ts.wf_mid = std::move(rgb_mid);
     ts.wf_high = std::move(rgb_high);
-    ts.wf_bin_sec = 0.02;
+    ts.wf_bin_sec = 0.005;
     ts.drop_in_sec = 0.0;
     ts.outro_phrase_sec = duration > 20.0 ? duration * 0.78 : duration * 0.7;
     ts.is_preloaded = false;
@@ -2216,7 +2282,7 @@ int preload_track(int slot, const char* file_path, double bpm, double beat_offse
     double duration = compute_decoder_duration(new_decoder);
 
     std::vector<float> rgb_low, rgb_mid, rgb_high;
-    build_deck_rgb_waveform(file_path, rgb_low, rgb_mid, rgb_high, 0.02);
+    build_deck_rgb_waveform(file_path, rgb_low, rgb_mid, rgb_high, 0.005);
 
     double clean_bpm = (bpm >= 40.0 && bpm <= 250.0) ? bpm : 120.0;
     double clean_off = beat_offset_sec >= 0.0 ? beat_offset_sec : 0.0;
@@ -2224,7 +2290,7 @@ int preload_track(int slot, const char* file_path, double bpm, double beat_offse
     double outro_phrase = duration > 20.0 ? duration * 0.72 : duration * 0.7;
     double ref_off = clean_off;
     detect_phrase_structure(
-        rgb_low, rgb_mid, rgb_high, 0.02, duration, clean_bpm, clean_off,
+        rgb_low, rgb_mid, rgb_high, 0.005, duration, clean_bpm, clean_off,
         drop_in, outro_phrase, ref_off
     );
 
@@ -2265,7 +2331,7 @@ int preload_track(int slot, const char* file_path, double bpm, double beat_offse
         ts.wf_low = std::move(rgb_low);
         ts.wf_mid = std::move(rgb_mid);
         ts.wf_high = std::move(rgb_high);
-        ts.wf_bin_sec = 0.02;
+        ts.wf_bin_sec = 0.005;
         ts.eq.bass_gain = 1.0f;
         ts.eq.mid_gain = 1.0f;
         ts.eq.treble_gain = 1.0f;
@@ -2346,9 +2412,7 @@ DeckLiveStateC get_deck_live_state(int slot) {
     st.outroPhraseSec = ts.outro_phrase_sec;
     st.isPreloaded = ts.is_preloaded ? 1 : 0;
     if (ts.has_decoder && ts.decoder && ts.decoder->outputSampleRate > 0) {
-        ma_uint64 cur = 0;
-        ma_decoder_get_cursor_in_pcm_frames(ts.decoder, &cur);
-        st.positionSec = (double)cur / ts.decoder->outputSampleRate;
+        st.positionSec = get_audible_position_locked(ts);
     }
     return st;
 }
