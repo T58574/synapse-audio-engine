@@ -1091,44 +1091,11 @@ static void get_audio_frames(TrackState& ts, float* out_buffer, int frame_count,
         }
     }
     
-    if (ts.tempo_ratio == 1.0 && ts.pitch_semi == 0.0) {
-        ma_uint64 read_frames = 0;
-        ma_decoder_read_pcm_frames(ts.decoder, out_buffer, frame_count, &read_frames);
-        float eff_vol = ts.volume * ts.gain_comp;
-        for (ma_uint64 i = 0; i < read_frames * channels; i++) {
-            volatile float* p = &out_buffer[i];
-            *p = *p * eff_vol;
-        }
-        if (read_frames < (ma_uint64)frame_count) {
-            memset(out_buffer + read_frames * channels, 0, (frame_count - read_frames) * channels * sizeof(float));
-            if (read_frames == 0) {
-                ts.is_playing = false;
-                ENGINE_LOGI("get_audio_frames: трек дошёл до конца (EOF) duration=%.3fs", ts.duration);
-            }
-        }
-
-        apply_eq(out_buffer, frame_count);
-        apply_dsp(out_buffer, frame_count);
-
-        if (ts.recent_samples.empty()) {
-            ts.recent_samples.assign(1024, 0.0f);
-        }
-        for (int i = 0; i < frame_count; i++) {
-            float mono = out_buffer[i * channels];
-            if (channels > 1) {
-                mono = (mono + out_buffer[i * channels + 1]) * 0.5f;
-            }
-            ts.recent_samples[ts.recent_ptr] = mono;
-            ts.recent_ptr = (ts.recent_ptr + 1) % 1024;
-        }
-        return;
-    }
-    
     if (!ts.stretch_initialized) {
         ts.stretch.presetDefault(channels, sample_rate);
         ts.stretch_initialized = true;
     }
-    
+
     int M = (int)round(frame_count * ts.tempo_ratio);
     if (M <= 0) M = 1;
     
@@ -1189,7 +1156,7 @@ static double get_audible_position_locked(const TrackState& ts) {
     ma_uint64 cur = 0;
     ma_decoder_get_cursor_in_pcm_frames(ts.decoder, &cur);
     double pos = (double)cur / (double)ts.decoder->outputSampleRate;
-    if (ts.stretch_initialized && (ts.tempo_ratio != 1.0 || ts.pitch_semi != 0.0)) {
+    if (ts.stretch_initialized) {
         double lat_frames = (double)ts.stretch.inputLatency() + ts.tempo_ratio * (double)ts.stretch.outputLatency();
         pos -= lat_frames / (double)ts.decoder->outputSampleRate;
         if (pos < 0.0) pos = 0.0;
@@ -1291,8 +1258,9 @@ static void audio_callback(ma_device* pDevice, void* pOutput, const void* pInput
                     }
                 }
 
-                // Compensate Signalsmith Stretch pipeline latency when starting with tempo_ratio != 1.0
-                if (ts_to.stretch_initialized && start_tempo != 1.0 && ts_to.decoder->outputSampleRate > 0) {
+                // Always compensate Signalsmith Stretch pipeline latency so the incoming deck
+                // exits the speakers phase-locked to the outgoing deck on frame 0.
+                if (ts_to.stretch_initialized && ts_to.decoder->outputSampleRate > 0) {
                     double lat_frames = (double)ts_to.stretch.inputLatency() + start_tempo * (double)ts_to.stretch.outputLatency();
                     seek_to += lat_frames / (double)ts_to.decoder->outputSampleRate;
                 }
@@ -1476,13 +1444,20 @@ static void audio_callback(ma_device* pDevice, void* pOutput, const void* pInput
             vol_in = (float)std::sin(t * M_PI * 0.5);
         }
 
+        float prev_vol_out = g_tracks[out_slot].mix_volume;
+        float prev_vol_in = g_tracks[in_slot].mix_volume;
         g_tracks[out_slot].mix_volume = vol_out;
         g_tracks[in_slot].mix_volume = vol_in;
 
         const float* b_out = (out_slot == 0) ? buf0.data() : buf1.data();
         const float* b_in  = (in_slot == 0) ? buf0.data() : buf1.data();
-        for (ma_uint32 i = 0; i < frameCount * 2; i++) {
-            mixed_stereo[i] = b_out[i] * vol_out + b_in[i] * vol_in;
+        float inv_frames = frameCount > 1 ? (1.0f / (float)(frameCount - 1)) : 1.0f;
+        for (ma_uint32 f = 0; f < frameCount; f++) {
+            float alpha = (float)f * inv_frames;
+            float vo = prev_vol_out + (vol_out - prev_vol_out) * alpha;
+            float vi = prev_vol_in + (vol_in - prev_vol_in) * alpha;
+            mixed_stereo[f * 2]     = b_out[f * 2]     * vo + b_in[f * 2]     * vi;
+            mixed_stereo[f * 2 + 1] = b_out[f * 2 + 1] * vo + b_in[f * 2 + 1] * vi;
         }
 
         if (t >= 1.0) {
@@ -2438,20 +2413,57 @@ int get_deck_waveform_window(
 
     double start_sec = center_sec - window_sec * 0.5;
     double step_sec = window_sec / (double)num_bins;
+    double inv_bin = 1.0 / ts.wf_bin_sec;
+
+    // Anti-aliased box-filter integration over each output bin's time span [t0, t1]
+    // so peaks never shimmer or throb while scrolling at 60 FPS.
     for (int i = 0; i < num_bins; i++) {
-        double t = start_sec + (i + 0.5) * step_sec;
-        if (t < 0.0) continue;
-        double fidx = t / ts.wf_bin_sec;
-        int idx0 = (int)std::floor(fidx);
-        double frac = fidx - (double)idx0;
-        if (idx0 >= 0 && (size_t)idx0 < n) {
-            int idx1 = ((size_t)(idx0 + 1) < n) ? (idx0 + 1) : idx0;
-            float w1 = (float)frac;
-            float w0 = 1.0f - w1;
-            out_low[i] = ts.wf_low[idx0] * w0 + ts.wf_low[idx1] * w1;
-            out_mid[i] = ts.wf_mid[idx0] * w0 + ts.wf_mid[idx1] * w1;
-            out_high[i] = ts.wf_high[idx0] * w0 + ts.wf_high[idx1] * w1;
+        double t0 = start_sec + i * step_sec;
+        double t1 = t0 + step_sec;
+        if (t1 <= 0.0) continue;
+        if (t0 < 0.0) t0 = 0.0;
+
+        double f0 = t0 * inv_bin;
+        double f1 = t1 * inv_bin;
+        int i0 = (int)std::floor(f0);
+        int i1 = (int)std::floor(f1);
+        if (i0 < 0) i0 = 0;
+        if ((size_t)i0 >= n) continue;
+        if ((size_t)i1 >= n) i1 = (int)n - 1;
+
+        double w_sum = 0.0;
+        double sl = 0.0, sm = 0.0, sh = 0.0;
+        for (int k = i0; k <= i1; k++) {
+            double seg_lo = std::max(f0, (double)k);
+            double seg_hi = std::min(f1, (double)(k + 1));
+            double w = seg_hi - seg_lo;
+            if (w > 0.0) {
+                sl += ts.wf_low[k] * w;
+                sm += ts.wf_mid[k] * w;
+                sh += ts.wf_high[k] * w;
+                w_sum += w;
+            }
         }
+        if (w_sum > 1e-6) {
+            out_low[i] = (float)(sl / w_sum);
+            out_mid[i] = (float)(sm / w_sum);
+            out_high[i] = (float)(sh / w_sum);
+        }
+    }
+
+    // Light 3-tap spatial smoothing [0.25, 0.5, 0.25] removes sub-pixel jaggedness
+    if (num_bins >= 3) {
+        auto smooth3 = [num_bins](float* arr) {
+            float prev = arr[0];
+            for (int i = 1; i + 1 < num_bins; i++) {
+                float cur = arr[i];
+                arr[i] = 0.25f * prev + 0.50f * cur + 0.25f * arr[i + 1];
+                prev = cur;
+            }
+        };
+        smooth3(out_low);
+        smooth3(out_mid);
+        smooth3(out_high);
     }
     return num_bins;
 }
